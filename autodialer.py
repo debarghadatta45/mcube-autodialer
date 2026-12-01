@@ -48,7 +48,9 @@ else:
 
 CONFIG_PATH = os.path.join(APP_DIR, "config.json")
 STATE_PATH = os.path.join(APP_DIR, "session_state.json")
+RECENT_CALLS_PATH = os.path.join(APP_DIR, "recent_calls.json")
 LOG_PATH = os.path.join(APP_DIR, "autodialer.log")
+PHONE_COOLDOWN_SECONDS = 3600  # 1 hour cooldown per number
 
 # Keep log file lightweight on low-spec/low-disk systems (cap at 1 MB)
 try:
@@ -103,6 +105,7 @@ EXCLUDE_SUB_STAGES = [
     "Waveform",
     "Language Barrier",
     "Language Barier",
+    "Lang Barrier",
     "Invalid Lead",
     "Not Interested",
     "Invalid",
@@ -587,6 +590,59 @@ class AutoDialer:
         self.dnp = 0
         self.processed = set()
         self.current_phone = ""
+        self.recent_phones: dict[str, float] = self._load_recent_phones()
+
+    @staticmethod
+    def _normalize_phone(phone: str) -> str:
+        digits = re.sub(r'\D', '', phone or '')
+        return digits[-10:] if len(digits) >= 10 else digits
+
+    def _prune_recent_phones(self, now_ts: Optional[float] = None):
+        now_ts = now_ts or time.time()
+        cutoff = now_ts - PHONE_COOLDOWN_SECONDS
+        expired = [k for k, v in self.recent_phones.items() if v < cutoff]
+        for k in expired:
+            del self.recent_phones[k]
+
+    def _load_recent_phones(self) -> dict:
+        if os.path.exists(RECENT_CALLS_PATH):
+            try:
+                with open(RECENT_CALLS_PATH, "r", encoding="utf-8") as f:
+                    data = json.load(f)
+                if isinstance(data, dict):
+                    now_ts = time.time()
+                    cutoff = now_ts - PHONE_COOLDOWN_SECONDS
+                    return {str(k): float(v) for k, v in data.items() if float(v) >= cutoff}
+            except Exception:
+                pass
+        return {}
+
+    def _save_recent_phones(self):
+        try:
+            self._prune_recent_phones()
+            with open(RECENT_CALLS_PATH, "w", encoding="utf-8") as f:
+                json.dump(self.recent_phones, f)
+        except Exception:
+            pass
+
+    def is_phone_in_cooldown(self, phone: str) -> int:
+        """Return remaining cooldown minutes if phone was dialed within 1 hour, else 0."""
+        norm = self._normalize_phone(phone)
+        if not norm:
+            return 0
+        now_ts = time.time()
+        last_ts = self.recent_phones.get(norm)
+        if last_ts and (now_ts - last_ts) < PHONE_COOLDOWN_SECONDS:
+            rem_mins = max(1, int((PHONE_COOLDOWN_SECONDS - (now_ts - last_ts)) // 60) + 1)
+            return rem_mins
+        return 0
+
+    def record_dialed_phone(self, phone: str):
+        norm = self._normalize_phone(phone)
+        if not norm:
+            return
+        self.recent_phones[norm] = time.time()
+        self._save_recent_phones()
 
     async def connect(self):
         """Connect to Chrome via CDP and find active pages with resilient auto-retry."""
@@ -778,9 +834,12 @@ class AutoDialer:
         """
         Find all table rows matching target stages in a single fast JS evaluation
         (low-spec optimized: avoids 150+ CDP round-trips per page scan).
+        Also skips any row displaying a phone number currently in 1-hour cooldown.
         """
         try:
-            raw_leads = await self.lsq.evaluate("""([targetStages, excludeStages, processedKeys]) => {
+            self._prune_recent_phones()
+            cooldown_nums = list(self.recent_phones.keys())
+            raw_leads = await self.lsq.evaluate("""([targetStages, excludeStages, processedKeys, cooldownNums]) => {
                 const results = [];
                 const processedSet = new Set(processedKeys);
                 const rows = document.querySelectorAll('table tbody tr');
@@ -792,6 +851,14 @@ class AutoDialer:
                     const lowText = text.toLowerCase();
 
                     if (excLower.some(exc => lowText.includes(exc))) continue;
+
+                    // Check if any 10-digit phone in the row is on 1-hour cooldown
+                    if (cooldownNums.length > 0) {
+                        const rowDigits = text.replace(/\\D/g, '');
+                        if (rowDigits.length >= 10 && cooldownNums.some(num => rowDigits.includes(num))) {
+                            continue;
+                        }
+                    }
 
                     let matchedStage = null;
                     for (const t of tgtLower) {
@@ -815,7 +882,7 @@ class AutoDialer:
                     }
                 }
                 return results;
-            }""", [TARGET_STAGES, EXCLUDE_SUB_STAGES, list(self.processed)])
+            }""", [TARGET_STAGES, EXCLUDE_SUB_STAGES, list(self.processed), cooldown_nums])
             return raw_leads or []
         except Exception:
             return []
@@ -859,6 +926,7 @@ class AutoDialer:
                 let stage = '';
                 let subStage = '';
                 let superSubStage = '';
+                let langBarrierVal = '';
 
                 // 0. Direct LeadSquared Opportunity Details DOM selectors
                 const oppStatus = document.querySelector('.opportunity-status-data, [data-schema-name="Status"]');
@@ -881,12 +949,13 @@ class AutoDialer:
                         if (/^(Opportunity\\s*)?Stage$/i.test(lbl) && !stage) stage = val;
                         else if (/^Sub\\s*Stage$/i.test(lbl) && !subStage) subStage = val;
                         else if (/^Super\\s*Sub\\s*Stage$/i.test(lbl) && !superSubStage) superSubStage = val;
+                        else if (/^Language\\s*Barr?ier$/i.test(lbl) && !langBarrierVal) langBarrierVal = val;
                     }
                 }
 
                 // Early return if all 3 fields were extracted via fast selectors (avoids heavy DOM reflows)
                 if (stage && subStage && superSubStage) {
-                    return { stage: stage, sub_stage: subStage, super_sub_stage: superSubStage };
+                    return { stage: stage, sub_stage: subStage, super_sub_stage: superSubStage, language_barrier: langBarrierVal };
                 }
 
                 // 1. Look for table rows where first cell matches Stage, Sub Stage or Super Sub Stage
@@ -1086,6 +1155,14 @@ class AutoDialer:
 
         phone_text = (await phone_link.inner_text()).strip()
         self.current_phone = phone_text
+
+        # Enforce 1-hour cooldown per phone number
+        rem_mins = self.is_phone_in_cooldown(phone_text)
+        if rem_mins > 0:
+            log(f"⏳ COOLDOWN SKIP: {phone_text} already dialed recently ({rem_mins}m left in 1hr cooldown)", "WARN")
+            self.ctrl.status(f"⏳ COOLDOWN ({rem_mins}m left)")
+            return "COOLDOWN"
+
         log(f"Found Click-to-Call Phone: {phone_text}", "OK")
 
         await phone_link.scroll_into_view_if_needed()
@@ -1096,11 +1173,14 @@ class AutoDialer:
         # Explicitly confirm call by clicking 'Yes'
         await self.confirm_yes()
 
+        # Record number into 1-hour cooldown tracker
+        self.record_dialed_phone(phone_text)
+
         # Dismiss any subsequent alert dialog
         await asyncio.sleep(0.5)
         await self.dismiss_alerts()
 
-        return True
+        return "OK"
 
     async def check_call_status(self) -> Optional[str]:
         """
@@ -1242,9 +1322,9 @@ class AutoDialer:
             if self.ctrl.stopped:
                 return "SKIPPED"
 
-            # Sleep/wake detector during active call monitoring
+            # Sleep/wake detector during active call monitoring (only if genuine >25s pause)
             now = time.time()
-            if now - last_tick > 12:
+            if now - last_tick > 25:
                 log("Laptop wake detected during call monitoring; re-syncing browser...", "WARN")
                 await asyncio.sleep(1.5)
                 await self.ensure_connected()
@@ -1719,20 +1799,10 @@ class AutoDialer:
 
         current_grid_page = start_page
         self.save_session_state(current_grid_page)
-        last_loop_ts = time.time()
 
         try:
             while not self.ctrl.stopped:
                 try:
-                    # Sleep/wake recovery: if laptop slept (> 15s gap), wait briefly and verify CDP
-                    now_ts = time.time()
-                    if now_ts - last_loop_ts > 15:
-                        log("Laptop wake-from-sleep detected! Stabilizing Chrome connection...", "WARN")
-                        self.ctrl.status("🔄 RESUMING AFTER SLEEP...")
-                        await asyncio.sleep(2.0)
-                        await self.ensure_connected()
-                    last_loop_ts = time.time()
-
                     if not await self.ensure_connected():
                         await asyncio.sleep(2)
                         continue
@@ -1756,7 +1826,6 @@ class AutoDialer:
                         self.ctrl.resume_event.clear()
                         await self.ctrl.resume_event.wait()
                         self.ctrl.resume_event.clear()
-                        last_loop_ts = time.time()
                         continue
 
                     # 1. Ensure we are on the grid
@@ -1808,30 +1877,36 @@ class AutoDialer:
                     if not await self.click_opportunity(lead):
                         continue
 
-                    # Check Stage, Sub Stage & Super Sub Stage before calling
+                    # Check Stage, Sub Stage, Super Sub Stage & Language Barrier before calling
                     stages = await self.get_lead_sub_stages()
                     stg = stages.get("stage", "").strip() or lead.get("stage", "").strip()
                     sub = stages.get("sub_stage", "").strip()
                     super_sub = stages.get("super_sub_stage", "").strip()
-                    if stg or sub or super_sub:
+                    lang_bar = stages.get("language_barrier", "").strip()
+                    if stg or sub or super_sub or lang_bar:
                         log(f"Lead Stage: '{stg}' | Sub Stage: '{sub}' | Super Sub Stage: '{super_sub}'", "INFO")
 
                     should_skip = False
                     skip_reason = ""
-                    for exc in EXCLUDE_SUB_STAGES:
-                        exc_lower = exc.lower()
-                        if stg and exc_lower in stg.lower():
-                            should_skip = True
-                            skip_reason = f"Stage is '{stg}' matches excluded '{exc}'"
-                            break
-                        if sub and exc_lower in sub.lower():
-                            should_skip = True
-                            skip_reason = f"Sub Stage is '{sub}' matches excluded '{exc}'"
-                            break
-                        if super_sub and exc_lower in super_sub.lower():
-                            should_skip = True
-                            skip_reason = f"Super Sub Stage is '{super_sub}' matches excluded '{exc}'"
-                            break
+                    if lang_bar and lang_bar.lower() not in ("no", "none", "false", "-", "n/a", "0"):
+                        should_skip = True
+                        skip_reason = f"Language Barrier field is '{lang_bar}'"
+
+                    if not should_skip:
+                        for exc in EXCLUDE_SUB_STAGES:
+                            exc_lower = exc.lower()
+                            if stg and exc_lower in stg.lower():
+                                should_skip = True
+                                skip_reason = f"Stage is '{stg}' matches excluded '{exc}'"
+                                break
+                            if sub and exc_lower in sub.lower():
+                                should_skip = True
+                                skip_reason = f"Sub Stage is '{sub}' matches excluded '{exc}'"
+                                break
+                            if super_sub and exc_lower in super_sub.lower():
+                                should_skip = True
+                                skip_reason = f"Super Sub Stage is '{super_sub}' matches excluded '{exc}'"
+                                break
 
                     if should_skip:
                         log(f"🚫 SKIPPING LEAD ({lead['name']}): {skip_reason}", "WARN")
@@ -1840,8 +1915,13 @@ class AutoDialer:
                         await self.return_to_grid()
                         continue
 
-                    # 4. Click the phone number & confirm
-                    if not await self.find_and_click_phone():
+                    # 4. Click the phone number & confirm (with 1-hour cooldown check)
+                    phone_res = await self.find_and_click_phone()
+                    if phone_res == "COOLDOWN":
+                        await asyncio.sleep(0.4)
+                        await self.return_to_grid()
+                        continue
+                    if not phone_res:
                         log("Skipping lead - phone link unavailable", "WARN")
                         self.dnp += 1
                         self.ctrl.stats(self.dialed, self.connected, self.dnp)
