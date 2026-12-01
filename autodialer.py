@@ -1104,8 +1104,12 @@ class AutoDialer:
 
     async def check_call_status(self) -> Optional[str]:
         """
-        Consolidated low-CPU check across MCUBE Landing Page, Asterisk Confbridge, and Call Log Row 0.
-        Combines DOM + table inspection into a single evaluate() per page.
+        Consolidated check across MCUBE Landing Page, Asterisk Confbridge, and Call Log Row 0.
+        Returns:
+            "ANSWER"       -> Customer answered / connected (auto-pause)
+            "BUSY"         -> MCUBE confirmed DNP / Busy / Failed / Hangup without answer
+            "PORTAL_CALL"  -> MCUBE Landing Page shows active 'Calling' (Hardphone/Softphone Leg-A accepted)
+            None           -> Waiting / idle
         """
         if self.ctrl and self.ctrl.customer_answered.is_set():
             log("Customer answer confirmed via Controller button!", "OK")
@@ -1123,34 +1127,44 @@ class AutoDialer:
                         let notif = document.querySelector('.call-notification');
                         if (notif) {
                             let text = (notif.innerText || '').toUpperCase();
-                            let cls = (notif.className || '').toLowerCase();
                             if (text.includes('DNP') || text.includes('BUSY') || text.includes('FAILED') ||
-                                text.includes('NO ANSWER') || text.includes('CANCEL') || text.includes('AGENT BUSY')) {
+                                text.includes('NO ANSWER') || text.includes('CANCEL') || text.includes('AGENT BUSY') ||
+                                text.includes('HANGUP')) {
                                 return 'BUSY';
                             }
-                            if (text.includes('ON CALL') || text.includes('ANSWER') || cls.includes('disposition-width')) {
+                            if (text.includes('ON CALL') || text.includes('ANSWER')) {
                                 return 'ANSWER';
+                            }
+                            if (text.includes('CALLING')) {
+                                return 'PORTAL_CALL';
                             }
                         }
                         let overlay = document.querySelector('.cdk-overlay-pane, .disposition-width, [class*="disposition-width"]');
                         if (overlay) {
                             let text = (overlay.innerText || '').toUpperCase();
                             if (text.includes('DISPOSITION FORM') || text.includes('DISPOSITION')) {
-                                if (text.includes('DNP') || text.includes('BUSY') || text.includes('FAILED') || text.includes('CANCEL')) {
+                                if (text.includes('DNP') || text.includes('BUSY') || text.includes('FAILED') ||
+                                    text.includes('CANCEL') || text.includes('NO ANSWER') || text.includes('HANGUP')) {
                                     return 'BUSY';
                                 }
+                                if (text.includes('ON CALL') || text.includes('ANSWER')) {
+                                    return 'ANSWER';
+                                }
+                                // Non-DNP Disposition Form popup (without HANGUP/DNP/BUSY) -> Customer connected
                                 return 'ANSWER';
                             }
                         }
-                        let row = document.querySelector('table tbody tr');
-                        if (row) {
-                            let cells = row.querySelectorAll('td');
-                            if (cells.length >= 8) {
-                                let cust = cells[1].innerText || '';
-                                let st = (cells[7].innerText || '').toUpperCase().trim();
-                                if (!phoneTail || cust.includes(phoneTail)) {
-                                    if (st === 'ANSWER' || st === 'ANSWERED') return 'ANSWER';
-                                    if (st.includes('BUSY') || st === 'NO ANSWER' || st === 'DNP' || st === 'CANCEL') return 'BUSY';
+                        if (phoneTail) {
+                            let row = document.querySelector('table tbody tr');
+                            if (row) {
+                                let cells = row.querySelectorAll('td');
+                                if (cells.length >= 8) {
+                                    let cust = cells[1].innerText || '';
+                                    let st = (cells[7].innerText || '').toUpperCase().trim();
+                                    if (cust.includes(phoneTail)) {
+                                        if (st === 'ANSWER' || st === 'ANSWERED') return 'ANSWER';
+                                        if (st.includes('BUSY') || st === 'NO ANSWER' || st === 'DNP' || st === 'CANCEL') return 'BUSY';
+                                    }
                                 }
                             }
                         }
@@ -1158,11 +1172,13 @@ class AutoDialer:
                     return null;
                 }""", phone_tail)
                 if portal_state == "ANSWER":
-                    log(f"MCUBE Landing Page ({p.url[:40]}): Call is CONNECTED ('On Call' / Non-DNP Disposition Form detected)!", "OK")
+                    log(f"MCUBE Landing Page ({p.url[:40]}): Call is CONNECTED ('On Call' / Non-DNP Disposition Form)!", "OK")
                     return "ANSWER"
                 elif portal_state == "BUSY":
-                    log(f"MCUBE Landing Page ({p.url[:40]}): Call status is 'DNP' / 'BUSY'!", "WARN")
+                    log(f"MCUBE Landing Page ({p.url[:40]}): MCUBE confirmed call disconnected ('DNP' / 'BUSY' / 'HANGUP')!", "WARN")
                     return "BUSY"
+                elif portal_state == "PORTAL_CALL":
+                    return "PORTAL_CALL"
             except Exception:
                 pass
 
@@ -1193,13 +1209,17 @@ class AutoDialer:
 
     async def monitor_call(self):
         """
-        Monitor MCUBE Softphone (dialer.mcube.com) + MCUBE Landing Page:
-        - Tracks ringing state directly from MCUBE Softphone (SIP.js sessions & UI).
-        - Detects when a ringing call is cut / ended (DNP/Busy) and moves to next lead immediately.
-        - Auto-pauses ONLY when customer answers ('On Call', non-DNP Disposition Form, or Confbridge >= 2).
-        - Sleep-safe: handles laptop sleep/wake without crashing.
+        Two-phase MCUBE Call Monitor (Softphone + Hardphone):
+        Phase 1 (Waiting for Agent Accept):
+          - Shows '⏳ WAITING FOR AGENT ACCEPT...' until either:
+            * MCUBE Softphone (dialer.mcube.com) session becomes 'Established' (or shows active call timer), OR
+            * Hardphone accepts & MCUBE Portal (vedantu.mcube.com) shows 'Calling' / 'On Call'.
+        Phase 2 (Ringing Customer — waits UNTIL MCUBE confirms disconnect):
+          - Shows '📞 RINGING CUSTOMER...' ONLY after agent's Softphone or Hardphone accepts.
+          - Keeps ringing until MCUBE explicitly confirms disconnect (Softphone session ends/terminates,
+            or Portal shows DNP/BUSY/HANGUP or 'Calling' notification closes), or customer answers!
         """
-        self.ctrl.status("📞 DIALING CUSTOMER...")
+        self.ctrl.status("⏳ WAITING FOR AGENT ACCEPT...")
         self.ctrl.customer_answered.clear()
         self.ctrl.skip_lead.clear()
 
@@ -1207,10 +1227,18 @@ class AutoDialer:
 
         start = time.time()
         last_tick = start
-        saw_softphone_active = False
+        agent_accepted = False
+        saw_softphone_session = False
+        saw_softphone_established = False
+        saw_portal_calling = False
+        accept_time = 0.0
         tick = 0
 
-        while time.time() - start < RING_TIMEOUT:
+        # Wait up to 180s max safety cap while call is actively ringing;
+        # if agent never accepts within RING_TIMEOUT (38s), move on.
+        MAX_CALL_WAIT = 180
+
+        while time.time() - start < MAX_CALL_WAIT:
             if self.ctrl.stopped:
                 return "SKIPPED"
 
@@ -1221,12 +1249,23 @@ class AutoDialer:
                 await asyncio.sleep(1.5)
                 await self.ensure_connected()
                 start += (now - last_tick)
+                if accept_time:
+                    accept_time += (now - last_tick)
             last_tick = time.time()
 
             elapsed = int(time.time() - start)
-            remaining = max(0, int(RING_TIMEOUT - elapsed))
-            state_label = "📞 RINGING (Softphone)..." if saw_softphone_active else "📞 DIALING..."
-            self.ctrl.status(f"{state_label} ({remaining}s)")
+
+            # If agent never accepted on Softphone or Hardphone within RING_TIMEOUT, stop waiting
+            if not agent_accepted and elapsed >= RING_TIMEOUT:
+                log(f"Agent did not accept call within {RING_TIMEOUT}s — moving to next lead", "WARN")
+                return "TIMEOUT"
+
+            if agent_accepted:
+                ring_secs = int(time.time() - accept_time)
+                self.ctrl.status(f"📞 RINGING CUSTOMER... ({ring_secs}s)")
+            else:
+                wait_left = max(0, RING_TIMEOUT - elapsed)
+                self.ctrl.status(f"⏳ WAITING FOR AGENT ACCEPT... ({wait_left}s)")
 
             if tick % 3 == 0:
                 await self.dismiss_alerts()
@@ -1240,20 +1279,28 @@ class AutoDialer:
                 log("Manual Skip clicked", "WARN")
                 return "SKIPPED"
 
-            # 1. Check MCUBE Landing Page & Confbridge (ANSWER vs DNP/BUSY)
+            # 1. Check MCUBE Portal & Confbridge
             status = await self.check_call_status()
             if status == "ANSWER":
                 log("📞 CALL STATUS: ANSWER CONFIRMED (MCUBE Disposition / On Call) — AUTO-PAUSED!", "OK")
                 return "CONNECTED"
             elif status == "BUSY":
-                log("MCUBE: Customer is BUSY / DNP — moving to next lead", "WARN")
+                log("MCUBE: Call disconnected (DNP / BUSY / HANGUP) — moving to next lead", "WARN")
                 return "DNP"
+            elif status == "PORTAL_CALL":
+                if not saw_portal_calling:
+                    saw_portal_calling = True
+                    log("MCUBE Portal: Active call detected (Hardphone/Softphone accepted).", "INFO")
+                if not agent_accepted:
+                    agent_accepted = True
+                    accept_time = time.time()
 
-            # 2. Monitor MCUBE Softphone (dialer.mcube.com) Ringing & Call-Cut state
+            # 2. Monitor MCUBE Softphone (dialer.mcube.com) SIP.js session state
             if self.mcube and not self.mcube.is_closed():
                 try:
                     sp = await self.mcube.evaluate("""() => {
-                        let sessionCount = 0;
+                        let activeCount = 0;
+                        let established = false;
                         let confBridged = false;
                         try {
                             if (typeof userAgent !== 'undefined' && userAgent && userAgent.sessions) {
@@ -1262,7 +1309,10 @@ class AutoDialer:
                                     if (!s) continue;
                                     let st = String(s.state || '').toLowerCase();
                                     if (st !== 'terminated') {
-                                        sessionCount++;
+                                        activeCount++;
+                                    }
+                                    if (st === 'established') {
+                                        established = true;
                                     }
                                     if (s.data && ((s.data.ConfbridgeChannels || []).length >= 2 || (s.data.ConfbridgeEvents || []).length >= 2)) {
                                         confBridged = true;
@@ -1273,51 +1323,77 @@ class AutoDialer:
 
                         const lower = (document.body.innerText || '').toLowerCase();
                         const hasTimer = /\\b0\\d:\\d{2}\\b/.test(lower);
-                        const ringing = sessionCount > 0 || hasTimer ||
-                            lower.includes('call in progress') || lower.includes('calling') ||
-                            lower.includes('ringing') || lower.includes('dialing') ||
-                            lower.includes('establishing') || lower.includes('trying');
-                        const ended = lower.includes('call ended') || lower.includes('disconnected') ||
+                        const spRinging = hasTimer || lower.includes('call in progress') || lower.includes('connected');
+                        const spEnded = lower.includes('call ended') || lower.includes('disconnected') ||
                             lower.includes('terminated') || lower.includes('busy') ||
                             lower.includes('rejected') || lower.includes('failed') ||
                             lower.includes('no answer');
 
-                        return { sessionCount, confBridged, ringing, ended };
+                        return { activeCount, established: established || hasTimer, confBridged, spRinging, spEnded };
                     }""")
 
                     if sp.get("confBridged"):
                         log("MCUBE Softphone: Customer bridged into conference!", "OK")
                         return "CONNECTED"
 
-                    if sp.get("sessionCount", 0) > 0 or sp.get("ringing"):
-                        if not saw_softphone_active:
-                            log("MCUBE Softphone: Ringing / active session detected.", "INFO")
-                        saw_softphone_active = True
+                    if sp.get("activeCount", 0) > 0:
+                        saw_softphone_session = True
+
+                    # Softphone accepted (Established or live timer) -> transition to RINGING!
+                    if sp.get("established") or sp.get("spRinging"):
+                        if not saw_softphone_established:
+                            saw_softphone_established = True
+                            log("MCUBE Softphone: Agent accepted call (Established) — Ringing customer!", "OK")
+                        if not agent_accepted:
+                            agent_accepted = True
+                            accept_time = time.time()
 
                     # Explicit call-cut / ended text on Softphone
-                    if sp.get("ended"):
-                        await asyncio.sleep(0.8)
+                    if sp.get("spEnded"):
+                        await asyncio.sleep(1.0)
                         if await self.check_call_status() == "ANSWER":
                             return "CONNECTED"
-                        log("MCUBE Softphone: Call ended / cut (DNP/BUSY) — moving to next lead", "WARN")
+                        log("MCUBE Softphone: Call disconnected / ended (DNP/BUSY) — moving to next lead", "WARN")
                         return "DNP"
 
-                    # Softphone was ringing/active, and now session ended & ringing stopped -> call was cut!
-                    if saw_softphone_active and sp.get("sessionCount", 0) == 0 and not sp.get("ringing") and elapsed >= 2:
-                        await asyncio.sleep(0.8)
+                    # Softphone session was Established (agent accepted) and now closed -> call is disconnected!
+                    if saw_softphone_established and sp.get("activeCount", 0) == 0 and not sp.get("spRinging"):
+                        await asyncio.sleep(1.0)
                         if await self.check_call_status() == "ANSWER":
                             return "CONNECTED"
-                        log("MCUBE Softphone: Ringing call cut (session closed) — moving to next lead", "WARN")
+                        log("MCUBE Softphone: Call disconnected (session closed) — moving to next lead", "WARN")
                         return "DNP"
+
+                    # Softphone incoming leg rang & terminated before agent accepted (missed/rejected)
+                    if saw_softphone_session and not saw_softphone_established and not saw_portal_calling and sp.get("activeCount", 0) == 0 and elapsed >= 4:
+                        await asyncio.sleep(1.2)
+                        st_after = await self.check_call_status()
+                        if st_after == "ANSWER":
+                            return "CONNECTED"
+                        if st_after != "PORTAL_CALL":
+                            log("MCUBE Softphone: Incoming leg closed without accept (DNP/Rejected) — moving to next lead", "WARN")
+                            return "DNP"
                 except Exception:
                     pass
+
+            # 3. Hardphone disconnect check: Portal was 'Calling' and now cleared without 'ANSWER'
+            if saw_portal_calling and not saw_softphone_established:
+                if status is None:
+                    # Wait 1.2s to verify if it transitioned to ANSWER/BUSY or truly closed
+                    await asyncio.sleep(1.2)
+                    st_final = await self.check_call_status()
+                    if st_final == "ANSWER":
+                        return "CONNECTED"
+                    if st_final != "PORTAL_CALL":
+                        log("MCUBE Portal: Hardphone call ended without customer answer (DNP) — moving to next lead", "WARN")
+                        return "DNP"
 
             await asyncio.sleep(0.6)
 
         if await self.check_call_status() == "ANSWER":
             return "CONNECTED"
 
-        log(f"Ring timeout ({RING_TIMEOUT}s) - Customer did not pick up", "WARN")
+        log("Max call wait reached without answer", "WARN")
         return "TIMEOUT"
 
     async def return_to_grid(self):
