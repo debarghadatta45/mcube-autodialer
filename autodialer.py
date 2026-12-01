@@ -245,36 +245,39 @@ def auto_launch_chrome():
             log("Google Chrome binary not found! Please install Chrome or launch it manually with port 9222.", "ERR")
             return False
 
-        log("Auto-launching Google Chrome on port 9222 with low-spec optimization flags...", "INFO")
-        low_spec_flags = [
+        log("Auto-launching Google Chrome on port 9222 with safe low-spec optimization flags...", "INFO")
+        safe_flags = [
             "--remote-debugging-port=9222",
             "--remote-allow-origins=*",
             f"--user-data-dir={profile_dir}",
             "--no-first-run",
             "--no-default-browser-check",
-            "--disable-background-networking",
             "--disable-background-timer-throttling",
             "--disable-renderer-backgrounding",
-            "--disable-extensions",
             "--disable-sync",
             "--disable-translate",
-            "--disable-default-apps",
-            "--disable-notifications",
             "--metrics-recording-only",
             "--no-pings",
             "--disk-cache-size=52428800",
-            "--renderer-process-limit=3",
             "--new-window",
             LSQ_MANAGE_URL,
             "https://dialer.mcube.com/index.html"
         ]
         try:
             if sys.platform == "win32":
-                flags_str = " ".join(f'"{f}"' if " " in f or "=" in f else f for f in low_spec_flags)
-                cmd = f'start "" "{chrome_bin}" {flags_str}'
+                cmd = (
+                    f'start "" "{chrome_bin}" '
+                    f'--remote-debugging-port=9222 --remote-allow-origins=* '
+                    f'--user-data-dir="{profile_dir}" '
+                    f'--no-first-run --no-default-browser-check '
+                    f'--disable-background-timer-throttling --disable-renderer-backgrounding '
+                    f'--disable-sync --disable-translate --metrics-recording-only --no-pings '
+                    f'--disk-cache-size=52428800 --new-window '
+                    f'"{LSQ_MANAGE_URL}" "https://dialer.mcube.com/index.html"'
+                )
                 subprocess.Popen(cmd, shell=True)
             else:
-                subprocess.Popen([chrome_bin] + low_spec_flags, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+                subprocess.Popen([chrome_bin] + safe_flags, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
         except Exception as e:
             log(f"Failed to auto-launch Chrome: {e}", "ERR")
             return False
@@ -622,6 +625,39 @@ class AutoDialer:
 
         return False
 
+    async def ensure_connected(self):
+        """
+        Sleep/Wake & Crash Protection:
+        Verify Chrome CDP connection is alive; if laptop slept or Chrome dropped CDP,
+        wait for network/Chrome recovery and seamlessly reconnect without crashing.
+        """
+        if self.ctrl.stopped:
+            return False
+
+        needs_reconnect = False
+        try:
+            if not self.browser or not self.browser.is_connected():
+                needs_reconnect = True
+            elif not self.lsq or self.lsq.is_closed():
+                await self.find_pages()
+                if not self.lsq or self.lsq.is_closed():
+                    needs_reconnect = True
+        except Exception:
+            needs_reconnect = True
+
+        if needs_reconnect:
+            log("⚠️ Browser CDP disconnected (laptop sleep/wake or closed tab). Reconnecting...", "WARN")
+            self.ctrl.status("🔄 RECONNECTING AFTER SLEEP...")
+            self.browser = None
+            self.lsq = None
+            self.mcube = None
+            self.mcube_portal = None
+            self.mcube_pages = []
+            await asyncio.sleep(1.5)
+            return await self.connect()
+
+        return True
+
     async def find_pages(self):
         """Dynamically detect or refresh LeadSquared and MCUBE pages."""
         self.lsq = None
@@ -666,11 +702,6 @@ class AutoDialer:
                         log(f"Found LeadSquared page: {p.url[:60]}", "OK")
                         break
 
-        # Fallback for MCUBE if dialer.mcube.com not explicitly matched yet
-        if not self.mcube and self.mcube_pages:
-            self.mcube = self.mcube_pages[0]
-            log(f"Using primary MCUBE tab: {self.mcube.url[:60]}", "OK")
-
         # Fallback: create LeadSquared page if completely absent
         ctx = self.browser.contexts[0]
         if not self.lsq:
@@ -678,9 +709,9 @@ class AutoDialer:
             self.lsq = await ctx.new_page()
             await self.lsq.goto(LSQ_MANAGE_URL)
 
-        # Fallback: create MCUBE page if completely absent
+        # Ensure MCUBE Browser Phone (dialer.mcube.com) is always open
         if not self.mcube:
-            log("Opening MCUBE Dialer tab: https://dialer.mcube.com/index.html", "INFO")
+            log("Opening MCUBE Browser Phone tab: https://dialer.mcube.com/index.html", "INFO")
             self.mcube = await ctx.new_page()
             await self.mcube.goto("https://dialer.mcube.com/index.html")
             self.mcube_pages.append(self.mcube)
@@ -1162,24 +1193,41 @@ class AutoDialer:
 
     async def monitor_call(self):
         """
-        Low-spec optimized call monitor (0.6s poll cadence, single-evaluate state reads).
+        Monitor MCUBE Softphone (dialer.mcube.com) + MCUBE Landing Page:
+        - Tracks ringing state directly from MCUBE Softphone (SIP.js sessions & UI).
+        - Detects when a ringing call is cut / ended (DNP/Busy) and moves to next lead immediately.
+        - Auto-pauses ONLY when customer answers ('On Call', non-DNP Disposition Form, or Confbridge >= 2).
+        - Sleep-safe: handles laptop sleep/wake without crashing.
         """
-        self.ctrl.status("📞 RINGING CUSTOMER...")
+        self.ctrl.status("📞 DIALING CUSTOMER...")
         self.ctrl.customer_answered.clear()
         self.ctrl.skip_lead.clear()
 
         await self.find_pages()
 
         start = time.time()
-        saw_in_progress = False
+        last_tick = start
+        saw_softphone_active = False
         tick = 0
 
         while time.time() - start < RING_TIMEOUT:
-            elapsed = int(time.time() - start)
-            remaining = int(RING_TIMEOUT - elapsed)
-            self.ctrl.status(f"📞 RINGING CUSTOMER... ({remaining}s)")
+            if self.ctrl.stopped:
+                return "SKIPPED"
 
-            # Dismiss alerts periodically (every ~1.8s) to save CDP round-trips
+            # Sleep/wake detector during active call monitoring
+            now = time.time()
+            if now - last_tick > 12:
+                log("Laptop wake detected during call monitoring; re-syncing browser...", "WARN")
+                await asyncio.sleep(1.5)
+                await self.ensure_connected()
+                start += (now - last_tick)
+            last_tick = time.time()
+
+            elapsed = int(time.time() - start)
+            remaining = max(0, int(RING_TIMEOUT - elapsed))
+            state_label = "📞 RINGING (Softphone)..." if saw_softphone_active else "📞 DIALING..."
+            self.ctrl.status(f"{state_label} ({remaining}s)")
+
             if tick % 3 == 0:
                 await self.dismiss_alerts()
             tick += 1
@@ -1192,39 +1240,74 @@ class AutoDialer:
                 log("Manual Skip clicked", "WARN")
                 return "SKIPPED"
 
+            # 1. Check MCUBE Landing Page & Confbridge (ANSWER vs DNP/BUSY)
             status = await self.check_call_status()
             if status == "ANSWER":
-                log("📞 CALL STATUS: ANSWER CONFIRMED (MCUBE Disposition / On Call pattern) — AUTO-PAUSED!", "OK")
+                log("📞 CALL STATUS: ANSWER CONFIRMED (MCUBE Disposition / On Call) — AUTO-PAUSED!", "OK")
                 return "CONNECTED"
             elif status == "BUSY":
-                log("MCUBE: Customer is BUSY / DNP (confirmed via call status) — moving to next lead", "WARN")
+                log("MCUBE: Customer is BUSY / DNP — moving to next lead", "WARN")
                 return "DNP"
 
-            # Lightweight status check on dialer.mcube.com without serializing full body.innerText
+            # 2. Monitor MCUBE Softphone (dialer.mcube.com) Ringing & Call-Cut state
             if self.mcube and not self.mcube.is_closed():
                 try:
-                    phone_ui = await self.mcube.evaluate("""() => {
+                    sp = await self.mcube.evaluate("""() => {
+                        let sessionCount = 0;
+                        let confBridged = false;
+                        try {
+                            if (typeof userAgent !== 'undefined' && userAgent && userAgent.sessions) {
+                                for (let id in userAgent.sessions) {
+                                    let s = userAgent.sessions[id];
+                                    if (!s) continue;
+                                    let st = String(s.state || '').toLowerCase();
+                                    if (st !== 'terminated') {
+                                        sessionCount++;
+                                    }
+                                    if (s.data && ((s.data.ConfbridgeChannels || []).length >= 2 || (s.data.ConfbridgeEvents || []).length >= 2)) {
+                                        confBridged = true;
+                                    }
+                                }
+                            }
+                        } catch(e) {}
+
                         const lower = (document.body.innerText || '').toLowerCase();
-                        return {
-                            ringing: lower.includes('call in progress') || lower.includes('calling') || lower.includes('ringing'),
-                            ended: lower.includes('call ended') || lower.includes('disconnected')
-                        };
+                        const hasTimer = /\\b0\\d:\\d{2}\\b/.test(lower);
+                        const ringing = sessionCount > 0 || hasTimer ||
+                            lower.includes('call in progress') || lower.includes('calling') ||
+                            lower.includes('ringing') || lower.includes('dialing') ||
+                            lower.includes('establishing') || lower.includes('trying');
+                        const ended = lower.includes('call ended') || lower.includes('disconnected') ||
+                            lower.includes('terminated') || lower.includes('busy') ||
+                            lower.includes('rejected') || lower.includes('failed') ||
+                            lower.includes('no answer');
+
+                        return { sessionCount, confBridged, ringing, ended };
                     }""")
-                    if phone_ui.get("ringing"):
-                        saw_in_progress = True
 
-                    if phone_ui.get("ended"):
-                        await asyncio.sleep(0.5)
-                        if await self.check_call_status() == "ANSWER":
-                            return "CONNECTED"
-                        log("MCUBE: Call ended without customer answer (DNP/BUSY)", "WARN")
-                        return "DNP"
+                    if sp.get("confBridged"):
+                        log("MCUBE Softphone: Customer bridged into conference!", "OK")
+                        return "CONNECTED"
 
-                    if saw_in_progress and not phone_ui.get("ringing") and elapsed > 6:
+                    if sp.get("sessionCount", 0) > 0 or sp.get("ringing"):
+                        if not saw_softphone_active:
+                            log("MCUBE Softphone: Ringing / active session detected.", "INFO")
+                        saw_softphone_active = True
+
+                    # Explicit call-cut / ended text on Softphone
+                    if sp.get("ended"):
                         await asyncio.sleep(0.8)
                         if await self.check_call_status() == "ANSWER":
                             return "CONNECTED"
-                        log("MCUBE: Outgoing ring stopped (DNP/BUSY)", "WARN")
+                        log("MCUBE Softphone: Call ended / cut (DNP/BUSY) — moving to next lead", "WARN")
+                        return "DNP"
+
+                    # Softphone was ringing/active, and now session ended & ringing stopped -> call was cut!
+                    if saw_softphone_active and sp.get("sessionCount", 0) == 0 and not sp.get("ringing") and elapsed >= 2:
+                        await asyncio.sleep(0.8)
+                        if await self.check_call_status() == "ANSWER":
+                            return "CONNECTED"
+                        log("MCUBE Softphone: Ringing call cut (session closed) — moving to next lead", "WARN")
                         return "DNP"
                 except Exception:
                     pass
@@ -1239,29 +1322,32 @@ class AutoDialer:
 
     async def return_to_grid(self):
         """
-        Return to Opportunity Management grid via GoBackToSource().
+        Return to Opportunity Management grid via GoBackToSource() with fast settle.
         """
         log("Returning to grid via GoBackToSource()...", "INFO")
         self.ctrl.status("🔙 RETURNING TO GRID...")
 
+        if not await self.ensure_connected():
+            return
+
         try:
             await self.lsq.evaluate("GoBackToSource()")
-            await asyncio.sleep(2)
         except Exception:
-            # Fallback: click back button or goto URL
             try:
                 back_btn = self.lsq.locator("a[onclick*='GoBackToSource'], a:has-text('Back')").first
                 if await back_btn.is_visible(timeout=1500):
                     await back_btn.click()
-                    await asyncio.sleep(2)
                 else:
                     await self.lsq.goto(LSQ_MANAGE_URL)
             except Exception:
-                await self.lsq.goto(LSQ_MANAGE_URL)
+                try:
+                    await self.lsq.goto(LSQ_MANAGE_URL)
+                except Exception:
+                    pass
 
-        # Wait for grid rows to appear
         try:
-            await self.lsq.wait_for_selector("table tbody tr", timeout=12000)
+            await self.lsq.wait_for_selector("table tbody tr", timeout=10000)
+            await asyncio.sleep(0.4)
             log("Successfully returned to Opportunity grid!", "OK")
         except Exception:
             pass
@@ -1557,156 +1643,178 @@ class AutoDialer:
 
         current_grid_page = start_page
         self.save_session_state(current_grid_page)
+        last_loop_ts = time.time()
 
         try:
             while not self.ctrl.stopped:
-                # Handle user jumping to a different page via controller widget
-                if self.ctrl.page_jump_requested:
-                    target = self.ctrl.requested_page
-                    self.ctrl.page_jump_requested = False
-                    log(f"Page jump requested by user: Navigating to Page {target}...", "CALL")
-                    self.ctrl.status(f"📄 JUMPING TO PAGE {target}...")
-                    current_grid_page = target
-                    await self.go_to_grid_page(target)
-                    self.ctrl.set_page_display(current_grid_page)
-                    self.save_session_state(current_grid_page)
-                    await asyncio.sleep(1)
+                try:
+                    # Sleep/wake recovery: if laptop slept (> 15s gap), wait briefly and verify CDP
+                    now_ts = time.time()
+                    if now_ts - last_loop_ts > 15:
+                        log("Laptop wake-from-sleep detected! Stabilizing Chrome connection...", "WARN")
+                        self.ctrl.status("🔄 RESUMING AFTER SLEEP...")
+                        await asyncio.sleep(2.0)
+                        await self.ensure_connected()
+                    last_loop_ts = time.time()
 
-                # Handle pause
-                if self.ctrl.paused:
-                    self.ctrl.status("⏸️ PAUSED")
-                    log("Auto-Dialer paused. Click Pause again to resume.", "WARN")
-                    self.ctrl.resume_event.clear()
-                    await self.ctrl.resume_event.wait()
-                    self.ctrl.resume_event.clear()
-                    continue
+                    if not await self.ensure_connected():
+                        await asyncio.sleep(2)
+                        continue
 
-                # 1. Ensure we are on the grid
-                self.ctrl.status(f"🔍 SCANNING PAGE {current_grid_page}...")
-                await self.ensure_on_grid()
-
-                # If returning to grid reset back to page 1, re-navigate to our active page
-                if current_grid_page > 1:
-                    page_now = await self.get_current_grid_page()
-                    if page_now != current_grid_page:
-                        await self.go_to_grid_page(current_grid_page)
-
-                self.ctrl.set_page_display(current_grid_page)
-                self.save_session_state(current_grid_page)
-
-                # 2. Get matching leads on current page
-                leads = await self.get_matching_rows()
-                log(f"[Page {current_grid_page}] Found {len(leads)} unprocessed leads", "INFO")
-
-                # If no leads remain on this page, advance to the next page!
-                if not leads:
-                    self.ctrl.status(f"📄 ADVANCING FROM PAGE {current_grid_page}...")
-                    log(f"Finished leads on Page {current_grid_page}. Moving to Page {current_grid_page + 1}...", "INFO")
-                    has_next = await self.click_next_page()
-                    if has_next:
-                        current_grid_page += 1
-                        log(f"Successfully arrived at Page {current_grid_page}!", "OK")
-                        self.ctrl.status(f"📄 PAGE {current_grid_page}")
+                    # Handle user jumping to a different page via controller widget
+                    if self.ctrl.page_jump_requested:
+                        target = self.ctrl.requested_page
+                        self.ctrl.page_jump_requested = False
+                        log(f"Page jump requested by user: Navigating to Page {target}...", "CALL")
+                        self.ctrl.status(f"📄 JUMPING TO PAGE {target}...")
+                        current_grid_page = target
+                        await self.go_to_grid_page(target)
                         self.ctrl.set_page_display(current_grid_page)
                         self.save_session_state(current_grid_page)
                         await asyncio.sleep(1)
+
+                    # Handle pause
+                    if self.ctrl.paused:
+                        self.ctrl.status("⏸️ PAUSED")
+                        log("Auto-Dialer paused. Click Pause again to resume.", "WARN")
+                        self.ctrl.resume_event.clear()
+                        await self.ctrl.resume_event.wait()
+                        self.ctrl.resume_event.clear()
+                        last_loop_ts = time.time()
                         continue
-                    else:
-                        self.ctrl.status("⏳ NO MORE LEADS - WAITING 10s")
-                        log(f"Reached final grid page (Page {current_grid_page}). Waiting 10s before looping from Page 1...", "WARN")
-                        await asyncio.sleep(10)
-                        current_grid_page = 1
-                        await self.go_to_grid_page(1)
-                        self.ctrl.set_page_display(1)
-                        self.save_session_state(1)
-                        self.processed.clear()
+
+                    # 1. Ensure we are on the grid
+                    self.ctrl.status(f"🔍 SCANNING PAGE {current_grid_page}...")
+                    await self.ensure_on_grid()
+
+                    # If returning to grid reset back to page 1, re-navigate to our active page
+                    if current_grid_page > 1:
+                        page_now = await self.get_current_grid_page()
+                        if page_now != current_grid_page:
+                            await self.go_to_grid_page(current_grid_page)
+
+                    self.ctrl.set_page_display(current_grid_page)
+                    self.save_session_state(current_grid_page)
+
+                    # 2. Get matching leads on current page
+                    leads = await self.get_matching_rows()
+                    log(f"[Page {current_grid_page}] Found {len(leads)} unprocessed leads", "INFO")
+
+                    # If no leads remain on this page, advance to the next page!
+                    if not leads:
+                        self.ctrl.status(f"📄 ADVANCING FROM PAGE {current_grid_page}...")
+                        log(f"Finished leads on Page {current_grid_page}. Moving to Page {current_grid_page + 1}...", "INFO")
+                        has_next = await self.click_next_page()
+                        if has_next:
+                            current_grid_page += 1
+                            log(f"Successfully arrived at Page {current_grid_page}!", "OK")
+                            self.ctrl.status(f"📄 PAGE {current_grid_page}")
+                            self.ctrl.set_page_display(current_grid_page)
+                            self.save_session_state(current_grid_page)
+                            await asyncio.sleep(0.8)
+                            continue
+                        else:
+                            self.ctrl.status("⏳ NO MORE LEADS - WAITING 10s")
+                            log(f"Reached final grid page (Page {current_grid_page}). Waiting 10s before looping from Page 1...", "WARN")
+                            await asyncio.sleep(10)
+                            current_grid_page = 1
+                            await self.go_to_grid_page(1)
+                            self.ctrl.set_page_display(1)
+                            self.save_session_state(1)
+                            self.processed.clear()
+                            continue
+
+                    # 3. Process the next lead
+                    lead = leads[0]
+                    self.processed.add(lead["key"])
+
+                    # Click the Opportunity link
+                    if not await self.click_opportunity(lead):
                         continue
 
-                # 3. Process the next lead
-                lead = leads[0]
-                self.processed.add(lead["key"])
+                    # Check Stage, Sub Stage & Super Sub Stage before calling
+                    stages = await self.get_lead_sub_stages()
+                    stg = stages.get("stage", "").strip() or lead.get("stage", "").strip()
+                    sub = stages.get("sub_stage", "").strip()
+                    super_sub = stages.get("super_sub_stage", "").strip()
+                    if stg or sub or super_sub:
+                        log(f"Lead Stage: '{stg}' | Sub Stage: '{sub}' | Super Sub Stage: '{super_sub}'", "INFO")
 
-                # Click the Opportunity link
-                if not await self.click_opportunity(lead):
-                    continue
+                    should_skip = False
+                    skip_reason = ""
+                    for exc in EXCLUDE_SUB_STAGES:
+                        exc_lower = exc.lower()
+                        if stg and exc_lower in stg.lower():
+                            should_skip = True
+                            skip_reason = f"Stage is '{stg}' matches excluded '{exc}'"
+                            break
+                        if sub and exc_lower in sub.lower():
+                            should_skip = True
+                            skip_reason = f"Sub Stage is '{sub}' matches excluded '{exc}'"
+                            break
+                        if super_sub and exc_lower in super_sub.lower():
+                            should_skip = True
+                            skip_reason = f"Super Sub Stage is '{super_sub}' matches excluded '{exc}'"
+                            break
 
-                # Check Stage, Sub Stage & Super Sub Stage before calling (exclude Demo Done, Wave Form not filled, Language Barrier, Invalid Lead, etc.)
-                stages = await self.get_lead_sub_stages()
-                stg = stages.get("stage", "").strip() or lead.get("stage", "").strip()
-                sub = stages.get("sub_stage", "").strip()
-                super_sub = stages.get("super_sub_stage", "").strip()
-                if stg or sub or super_sub:
-                    log(f"Lead Stage: '{stg}' | Sub Stage: '{sub}' | Super Sub Stage: '{super_sub}'", "INFO")
+                    if should_skip:
+                        log(f"🚫 SKIPPING LEAD ({lead['name']}): {skip_reason}", "WARN")
+                        self.ctrl.status(f"🚫 SKIPPED ({sub or super_sub or stg})")
+                        await asyncio.sleep(0.5)
+                        await self.return_to_grid()
+                        continue
 
-                should_skip = False
-                skip_reason = ""
-                for exc in EXCLUDE_SUB_STAGES:
-                    exc_lower = exc.lower()
-                    if stg and exc_lower in stg.lower():
-                        should_skip = True
-                        skip_reason = f"Stage is '{stg}' matches excluded '{exc}'"
-                        break
-                    if sub and exc_lower in sub.lower():
-                        should_skip = True
-                        skip_reason = f"Sub Stage is '{sub}' matches excluded '{exc}'"
-                        break
-                    if super_sub and exc_lower in super_sub.lower():
-                        should_skip = True
-                        skip_reason = f"Super Sub Stage is '{super_sub}' matches excluded '{exc}'"
-                        break
+                    # 4. Click the phone number & confirm
+                    if not await self.find_and_click_phone():
+                        log("Skipping lead - phone link unavailable", "WARN")
+                        self.dnp += 1
+                        self.ctrl.stats(self.dialed, self.connected, self.dnp)
+                        await self.return_to_grid()
+                        continue
 
-                if should_skip:
-                    log(f"🚫 SKIPPING LEAD ({lead['name']}): {skip_reason}", "WARN")
-                    self.ctrl.status(f"🚫 SKIPPED ({sub or super_sub or stg})")
-                    await asyncio.sleep(1)
-                    await self.return_to_grid()
-                    continue
-
-                # 4. Click the phone number & confirm
-                if not await self.find_and_click_phone():
-                    log("Skipping lead - phone link unavailable", "WARN")
-                    self.dnp += 1
+                    self.dialed += 1
                     self.ctrl.stats(self.dialed, self.connected, self.dnp)
-                    await self.return_to_grid()
-                    continue
 
-                self.dialed += 1
-                self.ctrl.stats(self.dialed, self.connected, self.dnp)
+                    # 5. Monitor call on MCUBE Softphone & Portal
+                    await asyncio.sleep(0.8)
+                    result = await self.monitor_call()
 
-                # 5. Monitor call on MCUBE
-                await asyncio.sleep(1)
-                result = await self.monitor_call()
+                    # 6. Handle Call Result
+                    if result == "CONNECTED":
+                        log("=" * 65, "OK")
+                        log(f"📞 CALL STATUS: ANSWER — AUTO-PAUSED ON LEAD: {lead['name']}", "OK")
+                        log("👉 Auto-dialer paused. Talk to lead and save disposition in LeadSquared.", "INFO")
+                        log("=" * 65, "OK")
+                        self.connected += 1
+                        self.ctrl.stats(self.dialed, self.connected, self.dnp)
+                        play_connected_chime()
+                        await self.wait_for_disposition()
+                        await self.return_to_grid()
 
-                # 6. Handle Call Result
-                if result == "CONNECTED":
-                    log("=" * 65, "OK")
-                    log(f"📞 CALL STATUS: ANSWER — AUTO-PAUSED ON LEAD: {lead['name']}", "OK")
-                    log("👉 Auto-dialer paused. Talk to lead and save disposition in LeadSquared.", "INFO")
-                    log("=" * 65, "OK")
-                    self.connected += 1
-                    self.ctrl.stats(self.dialed, self.connected, self.dnp)
-                    play_connected_chime()
-                    # Auto-pause dialer from advancing to the next lead and calling
-                    await self.wait_for_disposition()
-                    await self.return_to_grid()
+                    elif result in ("DNP", "TIMEOUT"):
+                        log(f"CALL {result}: {lead['name']}", "WARN")
+                        self.dnp += 1
+                        self.ctrl.stats(self.dialed, self.connected, self.dnp)
+                        self.ctrl.status(f"❌ {result}")
+                        await asyncio.sleep(DELAY_AFTER_DNP)
+                        await self.return_to_grid()
 
-                elif result in ("DNP", "TIMEOUT"):
-                    log(f"CALL {result}: {lead['name']}", "WARN")
-                    self.dnp += 1
-                    self.ctrl.stats(self.dialed, self.connected, self.dnp)
-                    self.ctrl.status(f"❌ {result}")
-                    await asyncio.sleep(DELAY_AFTER_DNP)
-                    await self.return_to_grid()
+                    elif result == "SKIPPED":
+                        log(f"LEAD SKIPPED: {lead['name']}", "WARN")
+                        await self.return_to_grid()
 
-                elif result == "SKIPPED":
-                    log(f"LEAD SKIPPED: {lead['name']}", "WARN")
-                    await self.return_to_grid()
+                    # Keep Python memory footprint lean on low-spec systems
+                    if self.dialed % 15 == 0:
+                        gc.collect()
 
-                # Keep Python memory footprint lean on low-spec systems
-                if self.dialed % 15 == 0:
-                    gc.collect()
+                    await asyncio.sleep(0.4)
 
-                await asyncio.sleep(0.5)
+                except Exception as loop_err:
+                    # Resilient self-healing loop: never crash on sleep/wake, network drop, or closed tab!
+                    log(f"Recovered from loop error (auto-healing): {loop_err}", "WARN")
+                    self.ctrl.status("🔄 RECOVERING CONNECTION...")
+                    await asyncio.sleep(2.0)
+                    await self.ensure_connected()
 
         except Exception as e:
             log(f"Execution Error: {e}", "ERR")
