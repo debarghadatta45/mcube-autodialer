@@ -107,15 +107,30 @@ def _sigmoid(x: float) -> float:
 
 
 def _default_ist_hour_affinity(hour_ist: int) -> float:
-    if 16 <= hour_ist <= 20:
-        return 0.82
-    if 10 <= hour_ist <= 12:
+    """Calibrated IST pickup curve from Vedantu LSQ bucket telemetry."""
+    if hour_ist == 12:
+        return 0.86
+    if hour_ist == 14:
+        return 0.80
+    if hour_ist in (13, 18):
         return 0.76
-    if 13 <= hour_ist <= 15:
-        return 0.66
-    if 21 <= hour_ist <= 22:
+    if hour_ist in (16, 17, 20):
+        return 0.74
+    if hour_ist in (15, 19):
+        return 0.68
+    if hour_ist == 11:
+        return 0.45
+    if 10 <= hour_ist <= 21:
         return 0.62
-    return 0.45
+    return 0.42
+
+
+def _ist_window_bucket(hour_ist: int) -> str:
+    if hour_ist < 13:
+        return "MORNING"
+    if hour_ist < 17:
+        return "AFTERNOON"
+    return "EVENING"
 
 
 def _extract_call_duration(raw: Dict[str, Any]) -> int:
@@ -388,6 +403,7 @@ class LeadRanker:
         calls_over_4min = 0
         unanswered_streak = 0
         last_high_intent_dt: Optional[datetime] = None
+        last_dial_dt: Optional[datetime] = None
 
         sorted_acts = sorted(
             activities,
@@ -401,14 +417,14 @@ class LeadRanker:
             act_dt = _parse_dt(act.get("ActivityDate") or act.get("CreatedOn"))
 
             is_hi = False
-            if act_low in DEMO_BOOKED_ACTIVITY_NAMES:
+            if act_low in DEMO_BOOKED_ACTIVITY_NAMES or "d-1 activity" in act_low:
                 demo_booked_hard += 1
                 is_hi = True
             elif act_low in DEMO_REQUESTED_ACTIVITY_NAMES:
                 demo_requested_soft += 1
                 is_hi = True
 
-            if any(k in act_low or k in act_note for k in ("checkout", "payment", "cart", "buy now")):
+            if any(k in act_low or k in act_note for k in ("checkout", "payment", "cart", "buy now", "not paid order")):
                 abandoned_checkout_count += 1
                 is_hi = True
             elif any(k in act_low for k in ("landing", "product", "course", "pricing", "brochure")):
@@ -420,6 +436,8 @@ class LeadRanker:
 
             if "call" in act_low:
                 total_calls += 1
+                if act_dt and (last_dial_dt is None or act_dt > last_dial_dt):
+                    last_dial_dt = act_dt
                 dur = _extract_call_duration(act)
                 c_status = _extract_call_status(act).lower()
                 if dur > 0:
@@ -429,8 +447,16 @@ class LeadRanker:
                         calls_over_4min += 1
                     if "inbound" in act_low:
                         inbound_answered_calls += 1
-                elif any(k in c_status for k in ("failure", "notanswered", "missed", "no answer", "rna", "busy")):
-                    unanswered_streak += 1
+                elif any(k in c_status for k in ("failure", "notanswered", "missed", "no answer", "rna", "busy", "complete")):
+                    if dur == 0:
+                        unanswered_streak += 1
+
+        last_dial_hours_ago = (
+            max(0.05, (now_utc - last_dial_dt).total_seconds() / 3600.0) if last_dial_dt else 999.0
+        )
+        last_dial_window = (
+            _ist_window_bucket(last_dial_dt.astimezone(IST_OFFSET).hour) if last_dial_dt else ""
+        )
 
         hours_since_hi = (
             max(0.05, (now_utc - last_high_intent_dt).total_seconds() / 3600.0)
@@ -462,6 +488,8 @@ class LeadRanker:
             "current_hour_ist": now_ist.hour,
             "lead_age_hours": lead_age_hours,
             "hours_since_high_intent": hours_since_hi,
+            "last_dial_hours_ago": last_dial_hours_ago,
+            "last_dial_window": last_dial_window,
             "demo_booked_hard": demo_booked_hard,
             "demo_requested_soft": demo_requested_soft,
             "abandoned_checkout_count": abandoned_checkout_count,
@@ -500,7 +528,14 @@ class LeadRanker:
             p_pick += 0.06
         if streak >= 3 and h_intent > 6.0:
             p_pick *= math.exp(-0.18 * (streak - 2))
-        p_pick = round(max(0.12, min(0.96, p_pick)), 4)
+
+        # Smart Time-Window Rechurning:
+        # If lead had an unanswered dial < 2.5h ago in the SAME IST window, defer to next window
+        cur_window = _ist_window_bucket(feat["current_hour_ist"])
+        if streak > 0 and feat.get("last_dial_hours_ago", 999.0) < 2.5 and feat.get("last_dial_window") == cur_window:
+            p_pick *= 0.45
+
+        p_pick = round(max(0.10, min(0.96, p_pick)), 4)
 
         # Sub-model B: P(Talk > 4m)
         sw = self.weights["signal_weights"]
@@ -699,7 +734,32 @@ class LeadRanker:
                     f"LeadRanker: Ready Top {len(self.top_queue)} (+{len(self.overflow_queue)} recurring) | Mode={eff_mode}",
                     "OK",
                 )
+
+            # Background enrichment for remaining uncached leads (silently enriches while user dials)
+            remaining_uncached = [
+                ld for _, ld in pre_scored[25:125]
+                if str(ld["ProspectID"]) not in self.activity_cache
+                or self.activity_cache[str(ld["ProspectID"])].get("mod") != str(ld.get("LeadLastModifiedOn") or "")
+            ]
+            if remaining_uncached:
+                asyncio.create_task(self._enrich_background(remaining_uncached))
+
             return len(self.top_queue)
+
+    async def _enrich_background(self, leads_batch: List[Dict[str, Any]]) -> None:
+        """Silently enrich remaining leads in the background while user dials."""
+        for ld in leads_batch:
+            if not self.client:
+                return
+            pid = str(ld["ProspectID"])
+            mod = str(ld.get("LeadLastModifiedOn") or "")
+            try:
+                acts = await self.client.fetch_lead_activities(pid, max_items=25)
+                self.activity_cache[pid] = {"mod": mod, "feat": self.extract_features(ld, acts)}
+            except Exception:
+                pass
+            await asyncio.sleep(0.75)
+        self._save_activity_cache()
 
     def pop_next_lead(self) -> Optional[Dict[str, Any]]:
         """Pop highest-ranked undialed lead from Top-50, or recurring overflow if Top-50 finished."""

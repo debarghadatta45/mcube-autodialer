@@ -248,11 +248,16 @@ class LeadSquaredClient:
             "Parameter": {"ProspectId": prospect_id},
             "Paging": {"PageIndex": 1, "PageSize": max_items},
         }
-        data = await self._request("POST", "ProspectActivity.svc/Retrieve", json_body=payload)
+        data = await self._request(
+            "POST",
+            "ProspectActivity.svc/Retrieve",
+            params={"leadId": prospect_id},
+            json_body=payload,
+        )
         if isinstance(data, list):
             return data
         if isinstance(data, dict):
-            return data.get("ProspectActivities") or data.get("Activities") or []
+            return data.get("ProspectActivities") or data.get("Activities") or data.get("Data") or []
         return []
 
     async def fetch_lead_opportunities(self, prospect_id: str) -> List[Dict[str, Any]]:
