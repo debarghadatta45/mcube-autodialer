@@ -443,6 +443,21 @@ class LeadRanker:
         stream = str(lead.get("mx_Stream") or "")
         city = str(lead.get("mx_City") or "")
 
+        # Pass-1 enrichment from Lead object's max activity fields (when activities not fetched yet)
+        if not activities:
+            max_act_name = str(lead.get("ProspectActivityName_Max") or "").lower()
+            max_act_dt = _parse_dt(lead.get("ProspectActivityDate_Max") or lead.get("LeadLastModifiedOn"))
+            if max_act_name in DEMO_BOOKED_ACTIVITY_NAMES:
+                demo_booked_hard = max(demo_booked_hard, 1)
+            elif max_act_name in DEMO_REQUESTED_ACTIVITY_NAMES:
+                demo_requested_soft = max(demo_requested_soft, 1)
+            elif any(k in max_act_name for k in ("checkout", "payment", "cart", "buy now")):
+                abandoned_checkout_count = max(abandoned_checkout_count, 1)
+            elif any(k in max_act_name for k in ("landing", "product", "course", "pricing")):
+                product_landing_count = max(product_landing_count, 1)
+            if max_act_dt and hours_since_hi >= 999.0:
+                hours_since_hi = max(0.05, (now_utc - max_act_dt).total_seconds() / 3600.0)
+
         return {
             "current_hour_ist": now_ist.hour,
             "lead_age_hours": lead_age_hours,
@@ -553,10 +568,13 @@ class LeadRanker:
         configured_mode: str = "AUTO_ADAPTIVE",
         extra_excludes: Optional[List[str]] = None,
         log_fn=None,
+        status_fn=None,
     ) -> int:
         """
-        Sync leads from LSQ, delta-fetch activities, filter exclusions,
-        and build Top-50 (85/15 Exploit/Explore) + recurring overflow queue.
+        Two-pass fast Top-50 sync (~5-8s even on cold start):
+          1. Fetch recent leads (400 max) and pre-score immediately from Lead fields + cache.
+          2. Concurrently fetch activities ONLY for the top 25 uncached candidates.
+          3. Re-score and lock in Top-50 (85/15 Exploit/Explore) + recurring overflow.
         """
         if not self.client or not self.client.creds.is_configured():
             return 0
@@ -567,8 +585,10 @@ class LeadRanker:
             eff_mode = self.stats.resolve_effective_mode(configured_mode)
             if log_fn:
                 log_fn(f"LeadRanker: Syncing LSQ leads for Top-50 ({eff_mode})...", "INFO")
+            if status_fn:
+                status_fn("🧠 FETCHING LSQ LEADS...")
 
-            raw_leads = await self.client.fetch_leads(lookback_days=30, page_size=100, max_pages=6)
+            raw_leads = await self.client.fetch_leads(lookback_days=30, page_size=100, max_pages=4)
             eligible: List[Dict[str, Any]] = []
             for ld in raw_leads:
                 pid = str(ld.get("ProspectID") or "").strip()
@@ -579,21 +599,53 @@ class LeadRanker:
                     continue
                 eligible.append(ld)
 
-            # Delta activity fetch: only fetch activities when LeadLastModifiedOn changed
-            for ld in eligible[:150]:
+            # Pass 1: Instant pre-score to identify top 25 uncached candidates
+            pre_scored: List[Tuple[float, Dict[str, Any]]] = []
+            for ld in eligible:
+                pid = str(ld["ProspectID"])
+                mod = str(ld.get("LeadLastModifiedOn") or "")
+                cached = self.activity_cache.get(pid)
+                if cached and cached.get("mod") == mod:
+                    feat = cached["feat"]
+                else:
+                    feat = self.extract_features(ld, [])
+                s, _, _, _ = self.score_features(feat, eff_mode)
+                pre_scored.append((s, ld))
+
+            pre_scored.sort(key=lambda pair: pair[0], reverse=True)
+
+            to_fetch: List[Dict[str, Any]] = []
+            for _, ld in pre_scored:
                 pid = str(ld["ProspectID"])
                 mod = str(ld.get("LeadLastModifiedOn") or "")
                 cached = self.activity_cache.get(pid)
                 if not cached or cached.get("mod") != mod:
+                    to_fetch.append(ld)
+                if len(to_fetch) >= 25:
+                    break
+
+            # Pass 2: Concurrent activity fetch for top 25 uncached candidates (~4s)
+            if to_fetch:
+                done_cnt = 0
+                total_cnt = len(to_fetch)
+
+                async def _fetch_one(ld_item: Dict[str, Any]):
+                    nonlocal done_cnt
+                    pid = str(ld_item["ProspectID"])
+                    mod = str(ld_item.get("LeadLastModifiedOn") or "")
                     try:
-                        acts = await self.client.fetch_lead_activities(pid, max_items=30)
-                        feat = self.extract_features(ld, acts)
+                        acts = await self.client.fetch_lead_activities(pid, max_items=25)
+                        feat = self.extract_features(ld_item, acts)
                         self.activity_cache[pid] = {"mod": mod, "feat": feat}
                     except Exception:
-                        if not cached:
-                            self.activity_cache[pid] = {"mod": mod, "feat": self.extract_features(ld, [])}
+                        if pid not in self.activity_cache:
+                            self.activity_cache[pid] = {"mod": mod, "feat": self.extract_features(ld_item, [])}
+                    done_cnt += 1
+                    if status_fn and (done_cnt % 5 == 0 or done_cnt == total_cnt):
+                        status_fn(f"🧠 RANKING TOP-50 ({done_cnt}/{total_cnt})...")
 
-            self._save_activity_cache()
+                await asyncio.gather(*(_fetch_one(x) for x in to_fetch))
+                self._save_activity_cache()
 
             scored: List[Dict[str, Any]] = []
             for ld in eligible:

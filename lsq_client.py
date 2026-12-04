@@ -100,7 +100,7 @@ class LeadSquaredClient:
 
     def __init__(self, creds: LSQCredentials) -> None:
         self.creds = creds
-        self.limiter = AsyncRateLimiter(max_per_minute=45, max_concurrency=3)
+        self.limiter = AsyncRateLimiter(max_per_minute=90, max_concurrency=5)
 
     def update_credentials(self, creds: LSQCredentials) -> None:
         self.creds = creds

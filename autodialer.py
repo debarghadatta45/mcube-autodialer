@@ -1898,6 +1898,7 @@ class AutoDialer:
                                 configured_mode=self.creds.strategy_mode,
                                 extra_excludes=EXCLUDE_SUB_STAGES,
                                 log_fn=log,
+                                status_fn=self.ctrl.status,
                             )
                         except Exception as re_err:
                             log(f"LeadRanker sync warning (falling back to cached/grid): {re_err}", "WARN")
