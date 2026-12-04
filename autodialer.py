@@ -679,25 +679,46 @@ class AutoDialer:
     def _handle_keys_click(self):
         self._keys_update_requested = True
 
-    async def open_ranked_lead(self, item: dict) -> bool:
-        """Navigate directly to LeadDetails for a Top-50 ranked lead."""
+    async def open_ranked_lead(self, item: dict) -> str:
+        """
+        Resolve the relevant OpportunityId for a Top-50 ranked Lead and navigate directly
+        to OpportunityDetails?opportunityId=<ID>&opportunityEvent=12000.
+        Returns: "OK", "SKIP" (excluded/no active opp), or "ERR".
+        """
         pid = item.get("prospect_id", "")
         name = item.get("name", "Lead")
         score = item.get("score", 0)
         p4 = int(round(item.get("p_talk_4m", 0) * 100))
         reasons = ", ".join(item.get("reasons") or [])
-        log(f"Opening Top-50 Lead: {name} | Score={score} | P(4m+)={p4}% ({reasons})", "CALL")
+
+        opp_info = await self.ranker.resolve_relevant_opportunity(pid, extra_excludes=EXCLUDE_SUB_STAGES)
+        if opp_info and opp_info.get("excluded"):
+            log(f"🚫 SKIPPING TOP-50 LEAD ({name}): All opportunities are excluded/closed", "WARN")
+            self.ctrl.status(f"🚫 SKIPPED ({name[:18]})")
+            return "SKIP"
+
+        opp_id = opp_info.get("opportunity_id") if opp_info else None
+        opp_stage = opp_info.get("status", "") if opp_info else item.get("stage", "")
+
+        log(f"Opening Top-50 Opportunity: {name} ({opp_stage}) | Score={score} | P(4m+)={p4}% ({reasons})", "CALL")
         self.ctrl.lead(f"{name} ({score:.0f}% | 4m+:{p4}%)")
-        self.ctrl.status("📂 OPENING TOP-50 LEAD...")
+        self.ctrl.status("📂 OPENING OPPORTUNITY...")
 
         try:
-            url = f"https://in21.leadsquared.com/LeadManagement/LeadDetails?LeadID={pid}"
-            await self.lsq.goto(url, wait_until="domcontentloaded", timeout=20000)
-            await asyncio.sleep(0.8)
-            return True
+            await self.dismiss_alerts()
+            if opp_id:
+                url = f"https://in21.leadsquared.com/OpportunityManagement/OpportunityDetails?opportunityId={opp_id}&opportunityEvent=12000"
+            else:
+                url = f"https://in21.leadsquared.com/LeadManagement/LeadDetails?LeadID={pid}"
+            await self.lsq.goto(url, wait_until="domcontentloaded", timeout=15000)
+            try:
+                await self.lsq.wait_for_selector("a[onclick*='onLeadDetailsNumberClick'], a:has-text('+91')", timeout=6000)
+            except Exception:
+                await asyncio.sleep(0.6)
+            return "OK"
         except Exception as e:
-            log(f"Error opening Top-50 lead {pid}: {e}", "ERR")
-            return False
+            log(f"Error opening Top-50 opportunity {pid}: {e}", "ERR")
+            return "ERR"
 
     async def connect(self):
         """Connect to Chrome via CDP and find active pages with resilient auto-retry."""
@@ -1180,7 +1201,10 @@ class AutoDialer:
         Then automatically clicks 'Yes' to initiate the call.
         """
         self.ctrl.status("📱 CLICKING PHONE NUMBER...")
-        await asyncio.sleep(1.5)
+        try:
+            await self.lsq.wait_for_selector("a[onclick*='onLeadDetailsNumberClick'], a:has-text('+91')", timeout=5000)
+        except Exception:
+            await asyncio.sleep(0.6)
 
         # LeadSquared click-to-call link uses onLeadDetailsNumberClick()
         phone_link = self.lsq.locator("a[onclick*='onLeadDetailsNumberClick']").first
@@ -1910,7 +1934,8 @@ class AutoDialer:
                     lead = None
 
                     if ranked_lead:
-                        if not await self.open_ranked_lead(ranked_lead):
+                        open_res = await self.open_ranked_lead(ranked_lead)
+                        if open_res != "OK":
                             continue
                         lead = {
                             "name": ranked_lead["name"],

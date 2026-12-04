@@ -254,3 +254,21 @@ class LeadSquaredClient:
         if isinstance(data, dict):
             return data.get("ProspectActivities") or data.get("Activities") or []
         return []
+
+    async def fetch_lead_opportunities(self, prospect_id: str) -> List[Dict[str, Any]]:
+        """Fetch Opportunities (EventCode 12000) for a Lead via GetOpportunitiesOfLead."""
+        payload = {
+            "Paging": {"PageIndex": 1, "PageSize": 10},
+            "Sorting": {"ColumnName": "ModifiedOn", "Direction": "1"},
+        }
+        data = await self._request(
+            "POST",
+            "OpportunityManagement.svc/GetOpportunitiesOfLead",
+            params={"leadId": prospect_id, "opportunityType": "12000"},
+            json_body=payload,
+        )
+        if isinstance(data, dict):
+            return data.get("List") or []
+        if isinstance(data, list):
+            return data
+        return []

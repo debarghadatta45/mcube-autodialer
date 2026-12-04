@@ -740,3 +740,40 @@ class LeadRanker:
                 sw["website"] = round(max(0.1, min(1.2, sw["website"] + delta)), 4)
 
         self._save_weights()
+
+    async def resolve_relevant_opportunity(
+        self, prospect_id: str, extra_excludes: Optional[List[str]] = None
+    ) -> Optional[Dict[str, Any]]:
+        """
+        Fetch Opportunities for a Lead and return the most relevant active Opportunity
+        (excluding Demo Done, Deferred Hot, Wave Form not filled, Language Barrier, Won/Lost).
+        """
+        if not self.client:
+            return None
+        try:
+            opps = await self.client.fetch_lead_opportunities(prospect_id)
+        except Exception:
+            return None
+
+        if not opps:
+            return None
+
+        excludes = HARD_EXCLUDE_KEYWORDS + TERMINAL_STAGE_KEYWORDS + [e.lower() for e in (extra_excludes or []) if e]
+        for opp in opps:
+            opp_id = str(opp.get("OpportunityId") or "").strip()
+            if not opp_id:
+                continue
+            status = str(opp.get("Status") or "").strip()
+            reason = str(opp.get("StatusReason") or "").strip()
+            sub = str(opp.get("mx_Custom_4") or "").strip()
+            super_sub = str(opp.get("mx_Custom_12") or "").strip()
+            blob = f"{status} {reason} {sub} {super_sub}".lower()
+            if any(exc in blob for exc in excludes):
+                continue
+            return {
+                "opportunity_id": opp_id,
+                "status": f"{status} - {reason}".strip(" -") if reason else status,
+                "sub_stage": sub,
+                "super_sub_stage": super_sub,
+            }
+        return {"excluded": True}
