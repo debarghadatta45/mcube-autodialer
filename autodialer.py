@@ -1252,43 +1252,49 @@ class AutoDialer:
 
         phone_tail = re.sub(r'\D', '', self.current_phone)[-4:] if self.current_phone else ""
 
-        # 1. Single consolidated evaluate() on vedantu.mcube.com (.call-notification + Disposition Form + Row 0)
+        # 1. Single consolidated evaluate() on vedantu.mcube.com (Disposition Form + .call-notification + Row 0)
         for p in self.mcube_pages:
             if p.is_closed() or "vedantu.mcube.com" not in p.url.lower():
                 continue
             try:
                 portal_state = await p.evaluate("""(phoneTail) => {
                     try {
+                        // A. Check MCUBE Disposition Form popup FIRST (.cdk-overlay-pane / .dialerclass)
+                        let overlay = document.querySelector('.cdk-overlay-pane, .dialerclass, .disposition-width');
+                        if (overlay && overlay.offsetParent !== null) {
+                            let text = (overlay.innerText || '').toUpperCase();
+                            if (text.includes('DISPOSITION FORM') || (text.includes('DISPOSITION') && (text.includes('REMARK') || text.includes('SUBMIT') || text.includes('SAVE')))) {
+                                // Only treat as DNP/BUSY if the status badge explicitly says DNP/BUSY/NO ANSWER/FAILED/CANCEL
+                                // Note: 'HANGUP' on a Disposition Form means a connected call just ended and needs disposition!
+                                let badge = overlay.querySelector('.call-sec span, .badge, .status');
+                                let badgeText = badge ? (badge.innerText || '').toUpperCase() : '';
+                                if (badgeText.includes('DNP') || badgeText.includes('BUSY') || badgeText.includes('NO ANSWER') || badgeText.includes('FAILED') || badgeText.includes('CANCEL')) {
+                                    return 'BUSY';
+                                }
+                                return 'DISPOSITION_OPEN';
+                            }
+                        }
+
+                        // B. Check .call-notification widget
                         let notif = document.querySelector('.call-notification');
                         if (notif) {
                             let text = (notif.innerText || '').toUpperCase();
-                            if (text.includes('DNP') || text.includes('BUSY') || text.includes('FAILED') ||
-                                text.includes('NO ANSWER') || text.includes('CANCEL') || text.includes('AGENT BUSY') ||
-                                text.includes('HANGUP')) {
-                                return 'BUSY';
-                            }
                             if (text.includes('ON CALL') || text.includes('ANSWER')) {
                                 return 'ANSWER';
+                            }
+                            if (text.includes('DNP') || text.includes('BUSY') || text.includes('FAILED') ||
+                                text.includes('NO ANSWER') || text.includes('CANCEL') || text.includes('AGENT BUSY')) {
+                                return 'BUSY';
+                            }
+                            if (text.includes('HANGUP')) {
+                                return 'HANGUP';
                             }
                             if (text.includes('CALLING')) {
                                 return 'PORTAL_CALL';
                             }
                         }
-                        let overlay = document.querySelector('.cdk-overlay-pane, .disposition-width, [class*="disposition-width"]');
-                        if (overlay) {
-                            let text = (overlay.innerText || '').toUpperCase();
-                            if (text.includes('DISPOSITION FORM') || text.includes('DISPOSITION')) {
-                                if (text.includes('DNP') || text.includes('BUSY') || text.includes('FAILED') ||
-                                    text.includes('CANCEL') || text.includes('NO ANSWER') || text.includes('HANGUP')) {
-                                    return 'BUSY';
-                                }
-                                if (text.includes('ON CALL') || text.includes('ANSWER')) {
-                                    return 'ANSWER';
-                                }
-                                // Non-DNP Disposition Form popup (without HANGUP/DNP/BUSY) -> Customer connected
-                                return 'ANSWER';
-                            }
-                        }
+
+                        // C. Check Call Log Row 0 if phoneTail is known
                         if (phoneTail) {
                             let row = document.querySelector('table tbody tr');
                             if (row) {
@@ -1306,11 +1312,16 @@ class AutoDialer:
                     } catch(e) {}
                     return null;
                 }""", phone_tail)
-                if portal_state == "ANSWER":
-                    log(f"MCUBE Landing Page ({p.url[:40]}): Call is CONNECTED ('On Call' / Non-DNP Disposition Form)!", "OK")
+                if portal_state == "DISPOSITION_OPEN":
+                    log(f"MCUBE Disposition Form arrived ({p.url[:40]}) — AUTO-PAUSING!", "OK")
                     return "ANSWER"
+                elif portal_state == "ANSWER":
+                    log(f"MCUBE Landing Page ({p.url[:40]}): Call is CONNECTED ('On Call')!", "OK")
+                    return "ANSWER"
+                elif portal_state == "HANGUP":
+                    return "HANGUP"
                 elif portal_state == "BUSY":
-                    log(f"MCUBE Landing Page ({p.url[:40]}): MCUBE confirmed call disconnected ('DNP' / 'BUSY' / 'HANGUP')!", "WARN")
+                    log(f"MCUBE Landing Page ({p.url[:40]}): MCUBE confirmed call disconnected ('DNP' / 'BUSY')!", "WARN")
                     return "BUSY"
                 elif portal_state == "PORTAL_CALL":
                     return "PORTAL_CALL"
@@ -1366,6 +1377,7 @@ class AutoDialer:
         saw_softphone_session = False
         saw_softphone_established = False
         saw_portal_calling = False
+        saw_on_call = False
         accept_time = 0.0
         tick = 0
 
@@ -1417,10 +1429,17 @@ class AutoDialer:
             # 1. Check MCUBE Portal & Confbridge
             status = await self.check_call_status()
             if status == "ANSWER":
-                log("📞 CALL STATUS: ANSWER CONFIRMED (MCUBE Disposition / On Call) — AUTO-PAUSED!", "OK")
+                saw_on_call = True
+                log("📞 CALL STATUS: ANSWER / DISPOSITION CONFIRMED — AUTO-PAUSED!", "OK")
                 return "CONNECTED"
+            elif status == "HANGUP":
+                if saw_on_call:
+                    log("📞 MCUBE: Connected call hung up — AUTO-PAUSING for disposition!", "OK")
+                    return "CONNECTED"
+                log("MCUBE: Call ended (HANGUP without customer answer) — moving to next lead", "WARN")
+                return "DNP"
             elif status == "BUSY":
-                log("MCUBE: Call disconnected (DNP / BUSY / HANGUP) — moving to next lead", "WARN")
+                log("MCUBE: Call disconnected (DNP / BUSY) — moving to next lead", "WARN")
                 return "DNP"
             elif status == "PORTAL_CALL":
                 if not saw_portal_calling:
@@ -1596,9 +1615,10 @@ class AutoDialer:
             try:
                 if resp.status in (200, 201) and resp.request.method in ("POST", "PUT"):
                     url = resp.url.lower()
-                    if any(k in url for k in ["disposition", "savedisposition", "calldisposition", "updatedisposition"]):
-                        log(f"MCUBE disposition save detected: {resp.url[:70]}", "OK")
-                        disposition_saved.set()
+                    if any(k in url for k in ["disposition", "savedisposition", "calldisposition", "updatedisposition", "submitdisposition"]):
+                        if not any(k in url for k in ["get", "list", "fetch", "count", "status", "ping", "notification"]):
+                            log(f"MCUBE disposition save detected: {resp.url[:70]}", "OK")
+                            disposition_saved.set()
             except Exception:
                 pass
 
@@ -1615,12 +1635,40 @@ class AutoDialer:
             except Exception:
                 pass
 
+        saw_mcube_disp_open = False
         try:
-            # Stay paused until disposition POST is caught OR user clicks "Disposition Done"
+            # Stay paused until:
+            # 1) LeadSquared disposition POST is caught, OR
+            # 2) MCUBE disposition POST is caught, OR
+            # 3) MCUBE Disposition Form popup (.cdk-overlay-pane) was open and then closed/submitted, OR
+            # 4) User clicks "Disposition Done (Resume)"
             while not self.ctrl.disposition_done.is_set() and not disposition_saved.is_set() and not self.ctrl.stopped:
                 if not self.ctrl.paused:
                     break
-                await asyncio.sleep(0.4)
+
+                # Poll MCUBE Disposition Form open -> closed transition for auto-resume
+                for p in self.mcube_pages:
+                    if p.is_closed() or "vedantu.mcube.com" not in p.url.lower():
+                        continue
+                    try:
+                        disp_open = await p.evaluate("""() => {
+                            const ov = document.querySelector('.cdk-overlay-pane, .dialerclass');
+                            if (!ov || ov.offsetParent === null) return false;
+                            const txt = (ov.innerText || '').toUpperCase();
+                            return txt.includes('DISPOSITION');
+                        }""")
+                        if disp_open:
+                            saw_mcube_disp_open = True
+                        elif saw_mcube_disp_open and not disp_open:
+                            log("MCUBE Disposition Form submitted/closed — AUTO-RESUMING!", "OK")
+                            disposition_saved.set()
+                            break
+                    except Exception:
+                        pass
+
+                if disposition_saved.is_set():
+                    break
+                await asyncio.sleep(0.5)
         finally:
             if self.lsq:
                 try:
