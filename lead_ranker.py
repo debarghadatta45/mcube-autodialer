@@ -30,6 +30,8 @@ QUEUE_CACHE_PATH = os.path.join(get_vault_dir(), "ranked_queue.json")
 WEIGHTS_PATH = os.path.join(get_vault_dir(), "model_weights.json")
 DAILY_STATS_PATH = os.path.join(get_vault_dir(), "daily_stats.json")
 ACTIVITY_CACHE_PATH = os.path.join(get_vault_dir(), "activity_cache.json")
+RECENT_CALLS_PATH = os.path.join(get_vault_dir(), "recent_calls.json")
+PHONE_COOLDOWN_SECONDS = 7200  # 2-hour cooldown per 10-digit phone number
 
 HARD_EXCLUDE_KEYWORDS = [
     "open - demo done",
@@ -276,9 +278,60 @@ class LeadRanker:
         self.top_queue: List[Dict[str, Any]] = []
         self.overflow_queue: List[Dict[str, Any]] = []
         self.dialed_in_cycle: set[str] = set()
+        self.recent_phones: Dict[str, float] = self._load_recent_calls()
         self.last_refresh_ts: float = 0.0
         self._refresh_lock = asyncio.Lock()
         self._load_cached_queue()
+
+    @staticmethod
+    def normalize_phone(phone: str) -> str:
+        digits = re.sub(r"\D", "", phone or "")
+        return digits[-10:] if len(digits) >= 10 else digits
+
+    def _prune_recent_calls(self, now_ts: Optional[float] = None) -> None:
+        now_ts = now_ts or datetime.now(timezone.utc).timestamp()
+        cutoff = now_ts - PHONE_COOLDOWN_SECONDS
+        expired = [k for k, v in self.recent_phones.items() if v < cutoff]
+        for k in expired:
+            del self.recent_phones[k]
+
+    def _load_recent_calls(self) -> Dict[str, float]:
+        if os.path.exists(RECENT_CALLS_PATH):
+            try:
+                with open(RECENT_CALLS_PATH, "r", encoding="utf-8") as f:
+                    data = json.load(f)
+                if isinstance(data, dict):
+                    cutoff = datetime.now(timezone.utc).timestamp() - PHONE_COOLDOWN_SECONDS
+                    return {str(k): float(v) for k, v in data.items() if float(v) >= cutoff}
+            except Exception:
+                pass
+        return {}
+
+    def _save_recent_calls(self) -> None:
+        try:
+            self._prune_recent_calls()
+            with open(RECENT_CALLS_PATH, "w", encoding="utf-8") as f:
+                json.dump(self.recent_phones, f)
+        except Exception:
+            pass
+
+    def is_phone_in_cooldown(self, phone: str) -> int:
+        """Return remaining cooldown minutes if phone was dialed within 2 hours, else 0."""
+        norm = self.normalize_phone(phone)
+        if not norm:
+            return 0
+        now_ts = datetime.now(timezone.utc).timestamp()
+        last_ts = self.recent_phones.get(norm)
+        if last_ts and (now_ts - last_ts) < PHONE_COOLDOWN_SECONDS:
+            return max(1, int((PHONE_COOLDOWN_SECONDS - (now_ts - last_ts)) // 60) + 1)
+        return 0
+
+    def mark_phone_dialed(self, phone: str) -> None:
+        norm = self.normalize_phone(phone)
+        if not norm:
+            return
+        self.recent_phones[norm] = datetime.now(timezone.utc).timestamp()
+        self._save_recent_calls()
 
     def _load_weights(self) -> Dict[str, Any]:
         default_hours = {str(h): _default_ist_hour_affinity(h) for h in range(24)}
@@ -683,10 +736,20 @@ class LeadRanker:
                 self._save_activity_cache()
 
             scored: List[Dict[str, Any]] = []
+            seen_phones: set[str] = set()
             for ld in eligible:
                 pid = str(ld["ProspectID"])
+                phone = str(ld.get("Phone") or "").strip()
+                norm_phone = self.normalize_phone(phone)
+                if self.is_phone_in_cooldown(phone) > 0:
+                    continue
+
                 cached = self.activity_cache.get(pid)
                 feat = cached["feat"] if cached else self.extract_features(ld, [])
+                # Also skip if LSQ activity shows a dial within the last 2 hours
+                if feat.get("last_dial_hours_ago", 999.0) < 2.0:
+                    continue
+
                 score, p_pick, p_talk, reasons = self.score_features(feat, eff_mode)
 
                 name = str(ld.get("FirstName") or ld.get("mx_First_Name_Custom") or "Lead").strip()
@@ -694,7 +757,8 @@ class LeadRanker:
                     {
                         "prospect_id": pid,
                         "name": name,
-                        "phone": str(ld.get("Phone") or "").strip(),
+                        "phone": phone,
+                        "norm_phone": norm_phone,
                         "stage": str(ld.get("ProspectStage") or "").strip(),
                         "sub_stage": str(ld.get("mx_Custom_4") or "").strip(),
                         "super_sub_stage": str(ld.get("mx_Custom_12") or "").strip(),
@@ -708,6 +772,16 @@ class LeadRanker:
                 )
 
             scored.sort(key=lambda x: x["score"], reverse=True)
+
+            # Deduplicate by 10-digit phone number (keep highest-scoring lead per phone)
+            deduped: List[Dict[str, Any]] = []
+            for item in scored:
+                np = item.get("norm_phone") or item["prospect_id"]
+                if np in seen_phones:
+                    continue
+                seen_phones.add(np)
+                deduped.append(item)
+            scored = deduped
 
             # 85/15 Exploit/Explore split for Top-50
             exploit_count = self.TOP_N - self.EXPLORE_SLOTS
@@ -762,20 +836,26 @@ class LeadRanker:
         self._save_activity_cache()
 
     def pop_next_lead(self) -> Optional[Dict[str, Any]]:
-        """Pop highest-ranked undialed lead from Top-50, or recurring overflow if Top-50 finished."""
+        """Pop highest-ranked undialed lead from Top-50 (skipping any phone in 2-hour cooldown)."""
         while self.top_queue:
             item = self.top_queue.pop(0)
-            if item["prospect_id"] not in self.dialed_in_cycle:
-                self.dialed_in_cycle.add(item["prospect_id"])
-                self._save_cached_queue()
-                return item
+            if item["prospect_id"] in self.dialed_in_cycle:
+                continue
+            if self.is_phone_in_cooldown(item.get("phone", "")) > 0:
+                continue
+            self.dialed_in_cycle.add(item["prospect_id"])
+            self._save_cached_queue()
+            return item
 
         while self.overflow_queue:
             item = self.overflow_queue.pop(0)
-            if item["prospect_id"] not in self.dialed_in_cycle:
-                self.dialed_in_cycle.add(item["prospect_id"])
-                self._save_cached_queue()
-                return item
+            if item["prospect_id"] in self.dialed_in_cycle:
+                continue
+            if self.is_phone_in_cooldown(item.get("phone", "")) > 0:
+                continue
+            self.dialed_in_cycle.add(item["prospect_id"])
+            self._save_cached_queue()
+            return item
 
         return None
 

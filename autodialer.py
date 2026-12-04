@@ -912,7 +912,9 @@ class AutoDialer:
         (low-spec optimized: avoids 150+ CDP round-trips per page scan).
         """
         try:
-            raw_leads = await self.lsq.evaluate("""([targetStages, excludeStages, processedKeys]) => {
+            self.ranker._prune_recent_calls()
+            cooldown_nums = list(self.ranker.recent_phones.keys())
+            raw_leads = await self.lsq.evaluate("""([targetStages, excludeStages, processedKeys, cooldownNums]) => {
                 const results = [];
                 const processedSet = new Set(processedKeys);
                 const rows = document.querySelectorAll('table tbody tr');
@@ -924,6 +926,13 @@ class AutoDialer:
                     const lowText = text.toLowerCase();
 
                     if (excLower.some(exc => lowText.includes(exc))) continue;
+
+                    if (cooldownNums.length > 0) {
+                        const rowDigits = text.replace(/\\D/g, '');
+                        if (rowDigits.length >= 10 && cooldownNums.some(num => rowDigits.includes(num))) {
+                            continue;
+                        }
+                    }
 
                     let matchedStage = null;
                     for (const t of tgtLower) {
@@ -947,7 +956,7 @@ class AutoDialer:
                     }
                 }
                 return results;
-            }""", [TARGET_STAGES, EXCLUDE_SUB_STAGES, list(self.processed)])
+            }""", [TARGET_STAGES, EXCLUDE_SUB_STAGES, list(self.processed), cooldown_nums])
             return raw_leads or []
         except Exception:
             return []
@@ -1221,6 +1230,14 @@ class AutoDialer:
 
         phone_text = (await phone_link.inner_text()).strip()
         self.current_phone = phone_text
+
+        # Enforce strict 2-hour cooldown per 10-digit phone number
+        rem_mins = self.ranker.is_phone_in_cooldown(phone_text)
+        if rem_mins > 0:
+            log(f"⏳ 2HR COOLDOWN SKIP: {phone_text} already dialed recently ({rem_mins}m left)", "WARN")
+            self.ctrl.status(f"⏳ COOLDOWN ({rem_mins}m left)")
+            return "COOLDOWN"
+
         log(f"Found Click-to-Call Phone: {phone_text}", "OK")
 
         await phone_link.scroll_into_view_if_needed()
@@ -1231,11 +1248,14 @@ class AutoDialer:
         # Explicitly confirm call by clicking 'Yes'
         await self.confirm_yes()
 
+        # Record number in 2-hour persistent cooldown
+        self.ranker.mark_phone_dialed(phone_text)
+
         # Dismiss any subsequent alert dialog
         await asyncio.sleep(0.5)
         await self.dismiss_alerts()
 
-        return True
+        return "OK"
 
     async def check_call_status(self) -> Optional[str]:
         """
@@ -2067,8 +2087,13 @@ class AutoDialer:
                             await self.return_to_grid()
                         continue
 
-                    # 4. Click the phone number & confirm
-                    if not await self.find_and_click_phone():
+                    # 4. Click the phone number & confirm (with 2-hour cooldown guard)
+                    phone_res = await self.find_and_click_phone()
+                    if phone_res == "COOLDOWN":
+                        if not ranked_lead:
+                            await self.return_to_grid()
+                        continue
+                    if not phone_res:
                         log("Skipping lead - phone link unavailable", "WARN")
                         self.dnp += 1
                         self.ctrl.stats(self.dialed, self.connected, self.dnp)

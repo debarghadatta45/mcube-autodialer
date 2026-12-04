@@ -67,9 +67,23 @@ def test_adaptive_kpi_pacer():
     assert stats.resolve_effective_mode("AUTO_ADAPTIVE") == "TALK_4M"
 
 
+def test_2hr_phone_cooldown():
+    ranker = LeadRanker(client=None)
+    test_num = "+91 9998887776"
+    ranker.mark_phone_dialed(test_num)
+    rem = ranker.is_phone_in_cooldown("09998887776")
+    assert rem > 100  # ~120 mins remaining
+
+    # Clean up test entry
+    norm = ranker.normalize_phone(test_num)
+    ranker.recent_phones.pop(norm, None)
+    ranker._save_recent_calls()
+
+
 if __name__ == "__main__":
     test_dpapi_roundtrip()
     test_hard_exclusions()
     test_4m_talktime_scoring_priority()
     test_adaptive_kpi_pacer()
+    test_2hr_phone_cooldown()
     print("[OK] All LeadRanker + Auth + Adaptive KPI tests passed!")
