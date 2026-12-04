@@ -1,0 +1,690 @@
+"""
+LeadRankerPro Pure-Python Top-50 Scoring Engine & Adaptive KPI Pacer
+====================================================================
+Zero pandas/sklearn bloat: pure-Python multiplicative scoring
+  Score = P(Pick Up Now | IST Hour, Streak) * P(Talk > 4m | Intent, Recency)
+with:
+  - Hard exclusions: Demo Done, Deferred Hot, Wave Form not filled, Language Barrier, etc.
+  - Top-50 queue with 1-hour background delta refresh + recurring overflow
+  - Adaptive KPI Pacer: Sales/4m+ Talktime (2.5h goal) <-> 250+ Dials catch-up
+  - Online Bayesian/EMA outcome learning persisted in model_weights.json
+"""
+
+from __future__ import annotations
+
+import asyncio
+import json
+import math
+import os
+import re
+from datetime import datetime, timedelta, timezone
+from typing import Any, Dict, List, Optional, Tuple
+
+from lsq_auth import get_vault_dir
+from lsq_client import LeadSquaredClient
+
+
+IST_OFFSET = timezone(timedelta(hours=5, minutes=30))
+
+QUEUE_CACHE_PATH = os.path.join(get_vault_dir(), "ranked_queue.json")
+WEIGHTS_PATH = os.path.join(get_vault_dir(), "model_weights.json")
+DAILY_STATS_PATH = os.path.join(get_vault_dir(), "daily_stats.json")
+ACTIVITY_CACHE_PATH = os.path.join(get_vault_dir(), "activity_cache.json")
+
+HARD_EXCLUDE_KEYWORDS = [
+    "open - demo done",
+    "demo done",
+    "deferred hot",
+    "deffered hot",
+    "wave form not filled",
+    "waveform not filled",
+    "wave form",
+    "waveform",
+    "language barrier",
+    "language barier",
+    "lang barrier",
+    "not interested",
+    "invalid lead",
+    "invalid",
+    "user registered by mistake",
+]
+
+TERMINAL_STAGE_KEYWORDS = [
+    "won",
+    "converted",
+    "enrolled",
+    "lost",
+    "dropped",
+    "dead",
+    "closed",
+]
+
+DEMO_BOOKED_ACTIVITY_NAMES = {
+    "book a demo",
+    "online counselling session scheduled",
+    "dynamic form submission",
+}
+
+DEMO_REQUESTED_ACTIVITY_NAMES = {
+    "ld - request for online demo",
+    "request for online demo info_vmath",
+}
+
+
+def _ist_now() -> datetime:
+    return datetime.now(IST_OFFSET)
+
+
+def _parse_dt(value: Optional[str]) -> Optional[datetime]:
+    if not value:
+        return None
+    s = str(value).strip()
+    if not s:
+        return None
+    if s.endswith("Z"):
+        s = s[:-1] + "+00:00"
+    for fmt in (
+        None,
+        "%Y-%m-%d %H:%M:%S",
+        "%Y-%m-%d %H:%M:%S.%f",
+        "%Y-%m-%dT%H:%M:%S",
+        "%Y-%m-%dT%H:%M:%S.%f",
+        "%d-%m-%Y %H:%M:%S",
+        "%Y-%m-%d",
+    ):
+        try:
+            dt = datetime.fromisoformat(s) if fmt is None else datetime.strptime(s, fmt)
+            if dt.tzinfo is None:
+                dt = dt.replace(tzinfo=timezone.utc)
+            return dt.astimezone(timezone.utc)
+        except ValueError:
+            continue
+    return None
+
+
+def _sigmoid(x: float) -> float:
+    return 1.0 / (1.0 + math.exp(-max(-20.0, min(20.0, x))))
+
+
+def _default_ist_hour_affinity(hour_ist: int) -> float:
+    if 16 <= hour_ist <= 20:
+        return 0.82
+    if 10 <= hour_ist <= 12:
+        return 0.76
+    if 13 <= hour_ist <= 15:
+        return 0.66
+    if 21 <= hour_ist <= 22:
+        return 0.62
+    return 0.45
+
+
+def _extract_call_duration(raw: Dict[str, Any]) -> int:
+    for kv in raw.get("Data") or []:
+        if isinstance(kv, dict) and kv.get("Key") in ("Duration", "CallDuration", "TalkTime"):
+            try:
+                return max(0, int(float(kv.get("Value") or 0)))
+            except Exception:
+                pass
+    note = str((raw.get("ActivityFields") or {}).get("ActivityEvent_Note") or "")
+    m = re.search(r"Duration\{=\}(\d+)", note)
+    return int(m.group(1)) if m else 0
+
+
+def _extract_call_status(raw: Dict[str, Any]) -> str:
+    note = str((raw.get("ActivityFields") or {}).get("ActivityEvent_Note") or "")
+    m = re.search(r"Status\{=\}([^\{]+)", note)
+    if m:
+        return m.group(1).strip()
+    for kv in raw.get("Data") or []:
+        if isinstance(kv, dict) and kv.get("Key") == "CallType":
+            return str(kv.get("Value") or "")
+    return ""
+
+
+class DailyShiftStats:
+    """Tracks today's Dials (250+ target), Talktime (2.5h = 9000s target), and 4m+ calls."""
+
+    TARGET_DIALS = 250
+    TARGET_TALKTIME_SEC = 9000  # 2.5 hours
+
+    def __init__(self) -> None:
+        self.date_ist: str = _ist_now().strftime("%Y-%m-%d")
+        self.shift_start_ts: float = datetime.now(timezone.utc).timestamp()
+        self.dials: int = 0
+        self.connected: int = 0
+        self.dnp: int = 0
+        self.talktime_sec: int = 0
+        self.calls_over_4m: int = 0
+        self.load()
+
+    def _roll_day_if_needed(self) -> None:
+        today = _ist_now().strftime("%Y-%m-%d")
+        if self.date_ist != today:
+            self.date_ist = today
+            self.shift_start_ts = datetime.now(timezone.utc).timestamp()
+            self.dials = 0
+            self.connected = 0
+            self.dnp = 0
+            self.talktime_sec = 0
+            self.calls_over_4m = 0
+            self.save()
+
+    def load(self) -> None:
+        if os.path.exists(DAILY_STATS_PATH):
+            try:
+                with open(DAILY_STATS_PATH, "r", encoding="utf-8") as f:
+                    d = json.load(f)
+                if d.get("date_ist") == self.date_ist:
+                    self.shift_start_ts = float(d.get("shift_start_ts", self.shift_start_ts))
+                    self.dials = int(d.get("dials", 0))
+                    self.connected = int(d.get("connected", 0))
+                    self.dnp = int(d.get("dnp", 0))
+                    self.talktime_sec = int(d.get("talktime_sec", 0))
+                    self.calls_over_4m = int(d.get("calls_over_4m", 0))
+            except Exception:
+                pass
+
+    def save(self) -> None:
+        try:
+            with open(DAILY_STATS_PATH, "w", encoding="utf-8") as f:
+                json.dump(
+                    {
+                        "date_ist": self.date_ist,
+                        "shift_start_ts": self.shift_start_ts,
+                        "dials": self.dials,
+                        "connected": self.connected,
+                        "dnp": self.dnp,
+                        "talktime_sec": self.talktime_sec,
+                        "calls_over_4m": self.calls_over_4m,
+                    },
+                    f,
+                    indent=2,
+                )
+        except Exception:
+            pass
+
+    def record_dial(self, connected: bool, talk_sec: int = 0) -> None:
+        self._roll_day_if_needed()
+        self.dials += 1
+        if connected:
+            self.connected += 1
+            if talk_sec > 0:
+                self.talktime_sec += int(talk_sec)
+            if talk_sec >= 240:
+                self.calls_over_4m += 1
+        else:
+            self.dnp += 1
+        self.save()
+
+    def resolve_effective_mode(self, configured_mode: str) -> str:
+        """
+        In AUTO_ADAPTIVE mode:
+          - Default is TALK_4M (maximize 4+ minute calls & demos).
+          - If elapsed shift >= 90 mins and talktime is < 45% of expected pace
+            (over an 8-hour shift toward 2.5h = 9000s) and dials < 250,
+            automatically pivot to DIALS_250 catch-up mode!
+        """
+        self._roll_day_if_needed()
+        if configured_mode in ("TALK_4M", "DIALS_250"):
+            return configured_mode
+
+        elapsed_sec = max(0.0, datetime.now(timezone.utc).timestamp() - self.shift_start_ts)
+        if elapsed_sec < 5400:  # First 90 mins: always focus on 4m+ Talktime
+            return "TALK_4M"
+
+        if self.talktime_sec >= self.TARGET_TALKTIME_SEC:
+            return "TALK_4M"
+
+        shift_fraction = min(1.0, elapsed_sec / (8.0 * 3600.0))
+        expected_talk_sec = self.TARGET_TALKTIME_SEC * shift_fraction
+        if self.talktime_sec < 0.45 * expected_talk_sec and self.dials < self.TARGET_DIALS:
+            return "DIALS_250"
+
+        return "TALK_4M"
+
+
+class LeadRanker:
+    """
+    Lightweight Top-50 LeadRanker with 1-hour background refresh,
+    recurring overflow queue, and online Bayesian outcome learning.
+    """
+
+    TOP_N = 50
+    EXPLORE_SLOTS = 8
+    REFRESH_INTERVAL_SEC = 3600  # 1 hour
+
+    def __init__(self, client: Optional[LeadSquaredClient] = None) -> None:
+        self.client = client
+        self.stats = DailyShiftStats()
+        self.weights = self._load_weights()
+        self.activity_cache: Dict[str, Dict[str, Any]] = self._load_activity_cache()
+        self.top_queue: List[Dict[str, Any]] = []
+        self.overflow_queue: List[Dict[str, Any]] = []
+        self.dialed_in_cycle: set[str] = set()
+        self.last_refresh_ts: float = 0.0
+        self._refresh_lock = asyncio.Lock()
+        self._load_cached_queue()
+
+    def _load_weights(self) -> Dict[str, Any]:
+        default_hours = {str(h): _default_ist_hour_affinity(h) for h in range(24)}
+        default_signals = {
+            "demo_booked": 1.55,
+            "demo_requested": 0.85,
+            "checkout": 0.95,
+            "product_page": 0.35,
+            "inbound": 0.70,
+            "warmup": 0.55,
+            "website": 0.45,
+        }
+        if os.path.exists(WEIGHTS_PATH):
+            try:
+                with open(WEIGHTS_PATH, "r", encoding="utf-8") as f:
+                    w = json.load(f)
+                return {
+                    "hour_profile": {**default_hours, **(w.get("hour_profile") or {})},
+                    "signal_weights": {**default_signals, **(w.get("signal_weights") or {})},
+                }
+            except Exception:
+                pass
+        return {"hour_profile": default_hours, "signal_weights": default_signals}
+
+    def _save_weights(self) -> None:
+        try:
+            with open(WEIGHTS_PATH, "w", encoding="utf-8") as f:
+                json.dump(self.weights, f, indent=2)
+        except Exception:
+            pass
+
+    def _load_activity_cache(self) -> Dict[str, Dict[str, Any]]:
+        if os.path.exists(ACTIVITY_CACHE_PATH):
+            try:
+                with open(ACTIVITY_CACHE_PATH, "r", encoding="utf-8") as f:
+                    data = json.load(f)
+                if isinstance(data, dict):
+                    return data
+            except Exception:
+                pass
+        return {}
+
+    def _save_activity_cache(self) -> None:
+        try:
+            # Keep cache lean (max 800 most recent leads)
+            if len(self.activity_cache) > 800:
+                keys = list(self.activity_cache.keys())[-800:]
+                self.activity_cache = {k: self.activity_cache[k] for k in keys}
+            with open(ACTIVITY_CACHE_PATH, "w", encoding="utf-8") as f:
+                json.dump(self.activity_cache, f)
+        except Exception:
+            pass
+
+    def _load_cached_queue(self) -> None:
+        if os.path.exists(QUEUE_CACHE_PATH):
+            try:
+                with open(QUEUE_CACHE_PATH, "r", encoding="utf-8") as f:
+                    q = json.load(f)
+                self.last_refresh_ts = float(q.get("last_refresh_ts", 0.0))
+                self.top_queue = list(q.get("top_queue") or [])
+                self.overflow_queue = list(q.get("overflow_queue") or [])
+            except Exception:
+                pass
+
+    def _save_cached_queue(self) -> None:
+        try:
+            with open(QUEUE_CACHE_PATH, "w", encoding="utf-8") as f:
+                json.dump(
+                    {
+                        "last_refresh_ts": self.last_refresh_ts,
+                        "top_queue": self.top_queue,
+                        "overflow_queue": self.overflow_queue,
+                    },
+                    f,
+                )
+        except Exception:
+            pass
+
+    def needs_refresh(self) -> bool:
+        if not self.client or not self.client.creds.is_configured():
+            return False
+        if not self.top_queue and not self.overflow_queue:
+            return True
+        return (datetime.now(timezone.utc).timestamp() - self.last_refresh_ts) >= self.REFRESH_INTERVAL_SEC
+
+    @staticmethod
+    def is_hard_excluded(lead: Dict[str, Any], extra_excludes: Optional[List[str]] = None) -> bool:
+        stage = str(lead.get("ProspectStage") or "").strip()
+        sub_stage = str(lead.get("mx_Custom_4") or "").strip()
+        super_sub = str(lead.get("mx_Custom_12") or "").strip()
+        notes = str(lead.get("Notes") or "").strip()
+        max_act = str(lead.get("ProspectActivityName_Max") or "").strip()
+
+        stage_low = stage.lower()
+        if any(t in stage_low for t in TERMINAL_STAGE_KEYWORDS):
+            return True
+
+        combined = f"{stage} {sub_stage} {super_sub}".lower()
+        excludes = HARD_EXCLUDE_KEYWORDS + [e.lower() for e in (extra_excludes or []) if e]
+        if any(exc in combined for exc in excludes):
+            return True
+
+        if "demo done" in f"{notes} {max_act}".lower():
+            return True
+
+        return False
+
+    def extract_features(self, lead: Dict[str, Any], activities: List[Dict[str, Any]]) -> Dict[str, Any]:
+        now_utc = datetime.now(timezone.utc)
+        now_ist = _ist_now()
+
+        created_dt = _parse_dt(lead.get("CreatedOn"))
+        lead_age_hours = max(0.1, (now_utc - created_dt).total_seconds() / 3600.0) if created_dt else 720.0
+
+        demo_booked_hard = 0
+        demo_requested_soft = 0
+        abandoned_checkout_count = 0
+        product_landing_count = 0
+        total_calls = 0
+        answered_calls = 0
+        inbound_answered_calls = 0
+        calls_over_4min = 0
+        unanswered_streak = 0
+        last_high_intent_dt: Optional[datetime] = None
+
+        sorted_acts = sorted(
+            activities,
+            key=lambda a: str(a.get("ActivityDate") or a.get("CreatedOn") or ""),
+        )
+
+        for act in sorted_acts:
+            act_name = str(act.get("ActivityName") or act.get("EventName") or act.get("ActivityType") or "").strip()
+            act_low = act_name.lower()
+            act_note = str(act.get("ActivityNote") or "").lower()
+            act_dt = _parse_dt(act.get("ActivityDate") or act.get("CreatedOn"))
+
+            is_hi = False
+            if act_low in DEMO_BOOKED_ACTIVITY_NAMES:
+                demo_booked_hard += 1
+                is_hi = True
+            elif act_low in DEMO_REQUESTED_ACTIVITY_NAMES:
+                demo_requested_soft += 1
+                is_hi = True
+
+            if any(k in act_low or k in act_note for k in ("checkout", "payment", "cart", "buy now")):
+                abandoned_checkout_count += 1
+                is_hi = True
+            elif any(k in act_low for k in ("landing", "product", "course", "pricing", "brochure")):
+                product_landing_count += 1
+                is_hi = True
+
+            if is_hi and act_dt and (last_high_intent_dt is None or act_dt > last_high_intent_dt):
+                last_high_intent_dt = act_dt
+
+            if "call" in act_low:
+                total_calls += 1
+                dur = _extract_call_duration(act)
+                c_status = _extract_call_status(act).lower()
+                if dur > 0:
+                    answered_calls += 1
+                    unanswered_streak = 0
+                    if dur >= 240:
+                        calls_over_4min += 1
+                    if "inbound" in act_low:
+                        inbound_answered_calls += 1
+                elif any(k in c_status for k in ("failure", "notanswered", "missed", "no answer", "rna", "busy")):
+                    unanswered_streak += 1
+
+        hours_since_hi = (
+            max(0.05, (now_utc - last_high_intent_dt).total_seconds() / 3600.0)
+            if last_high_intent_dt
+            else 999.0
+        )
+
+        source = str(lead.get("mx_Channel_Source") or "").upper()
+        grade = str(lead.get("mx_Grade") or "")
+        stream = str(lead.get("mx_Stream") or "")
+        city = str(lead.get("mx_City") or "")
+
+        return {
+            "current_hour_ist": now_ist.hour,
+            "lead_age_hours": lead_age_hours,
+            "hours_since_high_intent": hours_since_hi,
+            "demo_booked_hard": demo_booked_hard,
+            "demo_requested_soft": demo_requested_soft,
+            "abandoned_checkout_count": abandoned_checkout_count,
+            "product_landing_count": product_landing_count,
+            "total_calls": total_calls,
+            "answered_calls": answered_calls,
+            "inbound_answered_calls": inbound_answered_calls,
+            "calls_over_4min": calls_over_4min,
+            "call_connect_rate": (answered_calls / total_calls) if total_calls > 0 else 0.0,
+            "unanswered_streak": unanswered_streak,
+            "is_website_source": 1 if "WEBSITE" in source else 0,
+            "has_stream": 1 if stream.strip() else 0,
+            "has_city": 1 if city.strip() else 0,
+            "has_senior_grade": 1 if any(g in grade for g in ("11", "12", "Dropper", "Repeater")) else 0,
+        }
+
+    def score_features(self, feat: Dict[str, Any], effective_mode: str) -> Tuple[float, float, float, List[str]]:
+        """
+        Return (composite_score_0_100, p_pickup, p_talk_4m, reasons).
+        """
+        hour_key = str(feat["current_hour_ist"])
+        base_p = float(self.weights["hour_profile"].get(hour_key, _default_ist_hour_affinity(feat["current_hour_ist"])))
+
+        tot_calls = feat["total_calls"]
+        ans_calls = feat["answered_calls"]
+        connect_rate = feat["call_connect_rate"]
+        streak = feat["unanswered_streak"]
+        h_intent = feat["hours_since_high_intent"]
+
+        p_pick = base_p
+        if tot_calls > 0:
+            p_pick = 0.65 * base_p + 0.35 * max(0.25, min(0.95, connect_rate + 0.25))
+        if feat["inbound_answered_calls"] >= 1:
+            p_pick += 0.14
+        elif ans_calls >= 1:
+            p_pick += 0.06
+        if streak >= 3 and h_intent > 6.0:
+            p_pick *= math.exp(-0.18 * (streak - 2))
+        p_pick = round(max(0.12, min(0.96, p_pick)), 4)
+
+        # Sub-model B: P(Talk > 4m)
+        sw = self.weights["signal_weights"]
+        lam = math.log(2.0) / 12.0
+        decay = math.exp(-lam * min(h_intent, 240.0))
+        intent_mult = 0.20 + 0.80 * decay
+
+        logit = -1.15
+        reasons: List[str] = []
+
+        if feat["demo_booked_hard"] > 0:
+            logit += sw["demo_booked"] * intent_mult
+            reasons.append("Demo Booked")
+        elif feat["demo_requested_soft"] > 0:
+            logit += sw["demo_requested"] * intent_mult
+            reasons.append("Demo Requested")
+
+        if feat["abandoned_checkout_count"] > 0:
+            logit += min(1.30, (sw["checkout"] + 0.15 * (feat["abandoned_checkout_count"] - 1)) * intent_mult)
+            reasons.append("Checkout Intent")
+
+        if feat["product_landing_count"] > 0:
+            logit += min(0.70, feat["product_landing_count"] * sw["product_page"] * intent_mult)
+            if not feat["abandoned_checkout_count"]:
+                reasons.append("Product Intent")
+
+        if feat["inbound_answered_calls"] >= 1:
+            logit += sw["inbound"]
+            reasons.append("Inbound Callback")
+        elif 1 <= ans_calls <= 3:
+            logit += sw["warmup"]
+            reasons.append(f"Warm-up ({ans_calls}x)")
+        elif tot_calls == 0 and feat["lead_age_hours"] <= 48.0:
+            logit += 0.65 * math.exp(-lam * feat["lead_age_hours"])
+            reasons.append("Fresh Untouched")
+
+        if feat["is_website_source"]:
+            logit += sw["website"]
+            reasons.append("WEBSITE")
+        if feat["has_stream"]:
+            logit += 0.35
+        if feat["has_city"]:
+            logit += 0.20
+        if feat["has_senior_grade"]:
+            logit += 0.20
+        if feat["calls_over_4min"] > 0:
+            logit += 0.30
+            reasons.append("Prior 4m+ Talker")
+
+        p_talk = round(_sigmoid(logit), 4)
+
+        if effective_mode == "DIALS_250":
+            # Velocity mode: prioritize highest pickup probability & fresh untouched leads
+            fresh_bonus = 1.25 if tot_calls == 0 else 1.0
+            raw = (0.72 * p_pick + 0.28 * p_talk) * fresh_bonus
+            score = round(min(99.9, raw * 100.0), 2)
+        else:
+            # TALK_4M mode: multiplicative P(Pick Up) * P(Talk > 4m)
+            score = round(min(99.9, (p_pick * p_talk) * 145.0), 2)
+
+        return score, p_pick, p_talk, reasons[:3]
+
+    async def refresh_top_50(
+        self,
+        configured_mode: str = "AUTO_ADAPTIVE",
+        extra_excludes: Optional[List[str]] = None,
+        log_fn=None,
+    ) -> int:
+        """
+        Sync leads from LSQ, delta-fetch activities, filter exclusions,
+        and build Top-50 (85/15 Exploit/Explore) + recurring overflow queue.
+        """
+        if not self.client or not self.client.creds.is_configured():
+            return 0
+        if self._refresh_lock.locked():
+            return len(self.top_queue)
+
+        async with self._refresh_lock:
+            eff_mode = self.stats.resolve_effective_mode(configured_mode)
+            if log_fn:
+                log_fn(f"LeadRanker: Syncing LSQ leads for Top-50 ({eff_mode})...", "INFO")
+
+            raw_leads = await self.client.fetch_leads(lookback_days=30, page_size=100, max_pages=6)
+            eligible: List[Dict[str, Any]] = []
+            for ld in raw_leads:
+                pid = str(ld.get("ProspectID") or "").strip()
+                phone = str(ld.get("Phone") or "").strip()
+                if not pid or not phone:
+                    continue
+                if self.is_hard_excluded(ld, extra_excludes):
+                    continue
+                eligible.append(ld)
+
+            # Delta activity fetch: only fetch activities when LeadLastModifiedOn changed
+            for ld in eligible[:150]:
+                pid = str(ld["ProspectID"])
+                mod = str(ld.get("LeadLastModifiedOn") or "")
+                cached = self.activity_cache.get(pid)
+                if not cached or cached.get("mod") != mod:
+                    try:
+                        acts = await self.client.fetch_lead_activities(pid, max_items=30)
+                        feat = self.extract_features(ld, acts)
+                        self.activity_cache[pid] = {"mod": mod, "feat": feat}
+                    except Exception:
+                        if not cached:
+                            self.activity_cache[pid] = {"mod": mod, "feat": self.extract_features(ld, [])}
+
+            self._save_activity_cache()
+
+            scored: List[Dict[str, Any]] = []
+            for ld in eligible:
+                pid = str(ld["ProspectID"])
+                cached = self.activity_cache.get(pid)
+                feat = cached["feat"] if cached else self.extract_features(ld, [])
+                score, p_pick, p_talk, reasons = self.score_features(feat, eff_mode)
+
+                name = str(ld.get("FirstName") or ld.get("mx_First_Name_Custom") or "Lead").strip()
+                scored.append(
+                    {
+                        "prospect_id": pid,
+                        "name": name,
+                        "phone": str(ld.get("Phone") or "").strip(),
+                        "stage": str(ld.get("ProspectStage") or "").strip(),
+                        "sub_stage": str(ld.get("mx_Custom_4") or "").strip(),
+                        "super_sub_stage": str(ld.get("mx_Custom_12") or "").strip(),
+                        "score": score,
+                        "p_pickup": p_pick,
+                        "p_talk_4m": p_talk,
+                        "total_calls": feat["total_calls"],
+                        "reasons": reasons,
+                        "feat": feat,
+                    }
+                )
+
+            scored.sort(key=lambda x: x["score"], reverse=True)
+
+            # 85/15 Exploit/Explore split for Top-50
+            exploit_count = self.TOP_N - self.EXPLORE_SLOTS
+            exploit = scored[:exploit_count]
+            exploit_ids = {x["prospect_id"] for x in exploit}
+
+            explore_pool = [
+                x for x in scored[exploit_count:]
+                if x["prospect_id"] not in exploit_ids and x["total_calls"] <= 1
+            ]
+            explore = explore_pool[: self.EXPLORE_SLOTS]
+            top_50 = exploit + explore
+            top_ids = {x["prospect_id"] for x in top_50}
+            overflow = [x for x in scored if x["prospect_id"] not in top_ids]
+
+            self.top_queue = top_50
+            self.overflow_queue = overflow
+            self.dialed_in_cycle.clear()
+            self.last_refresh_ts = datetime.now(timezone.utc).timestamp()
+            self._save_cached_queue()
+
+            if log_fn:
+                log_fn(
+                    f"LeadRanker: Ready Top {len(self.top_queue)} (+{len(self.overflow_queue)} recurring) | Mode={eff_mode}",
+                    "OK",
+                )
+            return len(self.top_queue)
+
+    def pop_next_lead(self) -> Optional[Dict[str, Any]]:
+        """Pop highest-ranked undialed lead from Top-50, or recurring overflow if Top-50 finished."""
+        while self.top_queue:
+            item = self.top_queue.pop(0)
+            if item["prospect_id"] not in self.dialed_in_cycle:
+                self.dialed_in_cycle.add(item["prospect_id"])
+                self._save_cached_queue()
+                return item
+
+        while self.overflow_queue:
+            item = self.overflow_queue.pop(0)
+            if item["prospect_id"] not in self.dialed_in_cycle:
+                self.dialed_in_cycle.add(item["prospect_id"])
+                self._save_cached_queue()
+                return item
+
+        return None
+
+    def record_call_outcome(self, lead_item: Optional[Dict[str, Any]], connected: bool, talk_sec: int = 0) -> None:
+        """Update daily KPI stats and online Bayesian weights after each call."""
+        self.stats.record_dial(connected, talk_sec)
+
+        hour_key = str(_ist_now().hour)
+        cur_p = float(self.weights["hour_profile"].get(hour_key, 0.65))
+        target_p = 1.0 if connected else 0.0
+        self.weights["hour_profile"][hour_key] = round(max(0.15, min(0.95, 0.92 * cur_p + 0.08 * target_p)), 4)
+
+        if lead_item and isinstance(lead_item.get("feat"), dict):
+            feat = lead_item["feat"]
+            sw = self.weights["signal_weights"]
+            delta = 0.05 if (connected and talk_sec >= 240) else (-0.015 if not connected else 0.01)
+            if feat.get("demo_booked_hard", 0) > 0:
+                sw["demo_booked"] = round(max(0.4, min(2.5, sw["demo_booked"] + delta)), 4)
+            if feat.get("abandoned_checkout_count", 0) > 0:
+                sw["checkout"] = round(max(0.3, min(2.0, sw["checkout"] + delta)), 4)
+            if feat.get("is_website_source", 0) > 0:
+                sw["website"] = round(max(0.1, min(1.2, sw["website"] + delta)), 4)
+
+        self._save_weights()

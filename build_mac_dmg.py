@@ -25,6 +25,11 @@ def create_dmg():
     if os.path.exists(pyc):
         iso.add_file(pyc, '/APP/CONTENTS/MACOS/AUTODIAL.PYC;1', joliet_path='/MCUBE_AutoDialer.app/Contents/MacOS/autodialer.pyc', rr_name='autodialer.pyc')
 
+    for mod_name, iso_name in [('lsq_auth.pyc', 'LSQ_AUTH.PYC;1'), ('lsq_client.pyc', 'LSQ_CLIE.PYC;1'), ('lead_ranker.pyc', 'LEAD_RAN.PYC;1')]:
+        mod_path = os.path.join(app_root, 'Contents', 'MacOS', mod_name)
+        if os.path.exists(mod_path):
+            iso.add_file(mod_path, f'/APP/CONTENTS/MACOS/{iso_name}', joliet_path=f'/MCUBE_AutoDialer.app/Contents/MacOS/{mod_name}', rr_name=mod_name)
+
     cfg = 'config.json'
     if os.path.exists(cfg):
         iso.add_file(cfg, '/CONFIG.JSO;1', joliet_path='/config.json', rr_name='config.json')

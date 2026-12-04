@@ -30,6 +30,10 @@ from typing import Optional
 
 from playwright.async_api import async_playwright, Page, Browser
 
+from lsq_auth import LSQCredentials, load_credentials, save_credentials, prompt_lsq_credentials_dialog
+from lsq_client import LeadSquaredClient
+from lead_ranker import LeadRanker
+
 try:
     import winsound
 except ImportError:
@@ -97,6 +101,8 @@ TARGET_STAGES = [
 EXCLUDE_SUB_STAGES = [
     "Open - Demo Done",
     "Demo Done",
+    "Deferred Hot",
+    "Deffered Hot",
     "Wave Form not filled",
     "Waveform not filled",
     "Wave Form",
@@ -312,7 +318,7 @@ def play_connected_chime():
 # FLOATING MINI-CONTROLLER (Tkinter Always-on-Top)
 # ============================================================
 class MiniController:
-    def __init__(self, loop, initial_page=1):
+    def __init__(self, loop, initial_page=1, strategy_mode="AUTO_ADAPTIVE", on_mode_change=None, on_keys_click=None):
         self.loop = loop
         self.stopped = False
         self.paused = False
@@ -324,10 +330,15 @@ class MiniController:
         self.current_page = initial_page
         self.page_jump_requested = False
         self.requested_page = initial_page
+        self.strategy_mode = strategy_mode
+        self._on_mode_change = on_mode_change
+        self._on_keys_click = on_keys_click
         self.root = None
         self._status_lbl = None
         self._lead_lbl = None
         self._stats_lbl = None
+        self._kpi_lbl = None
+        self._mode_btn = None
         self._page_entry = None
         self._thread = threading.Thread(target=self._build, daemon=True)
         self._thread.start()
@@ -337,7 +348,7 @@ class MiniController:
         try:
             self.root = tk.Tk()
             self.root.title("Auto-Dialer Control")
-            self.root.geometry("340x350+25+25")
+            self.root.geometry("345x405+25+25")
             self.root.attributes("-topmost", True)
             self.root.resizable(False, False)
             self.root.configure(bg="#1E1E2E")
@@ -348,7 +359,7 @@ class MiniController:
                 font=("Segoe UI", 10, "bold"),
                 fg="#F9E2AF",
                 bg="#1E1E2E",
-                wraplength=320,
+                wraplength=325,
                 justify="left"
             )
             self._status_lbl.pack(pady=(8, 2), padx=10, anchor="w")
@@ -369,7 +380,41 @@ class MiniController:
                 fg="#BAC2DE",
                 bg="#1E1E2E"
             )
-            self._stats_lbl.pack(padx=10, anchor="w", pady=(0, 4))
+            self._stats_lbl.pack(padx=10, anchor="w")
+
+            self._kpi_lbl = tk.Label(
+                self.root,
+                text="Today: 0/250 Dials | 0/150m Talk | Queue: -",
+                font=("Segoe UI", 8, "bold"),
+                fg="#A6E3A1",
+                bg="#1E1E2E"
+            )
+            self._kpi_lbl.pack(padx=10, anchor="w", pady=(0, 4))
+
+            # Strategy Mode + API Keys Row
+            rank_frame = tk.Frame(self.root, bg="#1E1E2E")
+            rank_frame.pack(fill=tk.X, padx=10, pady=(0, 5))
+
+            self._mode_btn = tk.Button(
+                rank_frame,
+                text=self._mode_label(self.strategy_mode),
+                font=("Segoe UI", 8, "bold"),
+                bg="#313244",
+                fg="#F9E2AF",
+                cursor="hand2",
+                command=self._cycle_strategy_mode,
+            )
+            self._mode_btn.pack(side=tk.LEFT, expand=True, fill=tk.X, padx=(0, 3))
+
+            tk.Button(
+                rank_frame,
+                text="🔑 API Keys",
+                font=("Segoe UI", 8, "bold"),
+                bg="#45475A",
+                fg="#CDD6F4",
+                cursor="hand2",
+                command=self._open_keys_dialog,
+            ).pack(side=tk.LEFT)
 
             # Chrome Connection Action Row (Quick Launch & Reconnect)
             chrome_frame = tk.Frame(self.root, bg="#1E1E2E")
@@ -569,6 +614,40 @@ class MiniController:
             except Exception:
                 pass
 
+    @staticmethod
+    def _mode_label(mode: str) -> str:
+        if mode == "TALK_4M":
+            return "🗣️ Mode: Max 4m+ Talktime"
+        if mode == "DIALS_250":
+            return "🚀 Mode: 250+ Dials Velocity"
+        return "🤖 Mode: Auto-Adaptive (4m+ / 250)"
+
+    def _cycle_strategy_mode(self):
+        order = ["AUTO_ADAPTIVE", "TALK_4M", "DIALS_250"]
+        idx = order.index(self.strategy_mode) if self.strategy_mode in order else 0
+        self.strategy_mode = order[(idx + 1) % len(order)]
+        if self._mode_btn:
+            try:
+                self._mode_btn.config(text=self._mode_label(self.strategy_mode))
+            except Exception:
+                pass
+        if self._on_mode_change:
+            self._on_mode_change(self.strategy_mode)
+
+    def _open_keys_dialog(self):
+        if self._on_keys_click:
+            threading.Thread(target=self._on_keys_click, daemon=True).start()
+
+    def update_kpi(self, dials_today: int, talk_sec_today: int, queue_len: int, eff_mode: str = ""):
+        if self.root and self._kpi_lbl:
+            try:
+                talk_mins = talk_sec_today // 60
+                tag = " [250+ CatchUp]" if eff_mode == "DIALS_250" and self.strategy_mode == "AUTO_ADAPTIVE" else ""
+                txt = f"Today: {dials_today}/250 Dials | {talk_mins}/150m Talk | Q: {queue_len}{tag}"
+                self.root.after(0, lambda: self._safe_config_label(self._kpi_lbl, txt))
+            except Exception:
+                pass
+
 
 # ============================================================
 # MAIN AUTO-DIALER
@@ -587,6 +666,38 @@ class AutoDialer:
         self.dnp = 0
         self.processed = set()
         self.current_phone = ""
+        self.creds: LSQCredentials = load_credentials()
+        self.lsq_client: Optional[LeadSquaredClient] = LeadSquaredClient(self.creds) if self.creds.is_configured() else None
+        self.ranker: LeadRanker = LeadRanker(self.lsq_client)
+        self._keys_update_requested = False
+
+    def _handle_mode_change(self, new_mode: str):
+        self.creds.strategy_mode = new_mode
+        save_credentials(self.creds)
+        log(f"Strategy mode switched to: {new_mode}", "INFO")
+
+    def _handle_keys_click(self):
+        self._keys_update_requested = True
+
+    async def open_ranked_lead(self, item: dict) -> bool:
+        """Navigate directly to LeadDetails for a Top-50 ranked lead."""
+        pid = item.get("prospect_id", "")
+        name = item.get("name", "Lead")
+        score = item.get("score", 0)
+        p4 = int(round(item.get("p_talk_4m", 0) * 100))
+        reasons = ", ".join(item.get("reasons") or [])
+        log(f"Opening Top-50 Lead: {name} | Score={score} | P(4m+)={p4}% ({reasons})", "CALL")
+        self.ctrl.lead(f"{name} ({score:.0f}% | 4m+:{p4}%)")
+        self.ctrl.status("📂 OPENING TOP-50 LEAD...")
+
+        try:
+            url = f"https://in21.leadsquared.com/LeadManagement/LeadDetails?LeadID={pid}"
+            await self.lsq.goto(url, wait_until="domcontentloaded", timeout=20000)
+            await asyncio.sleep(0.8)
+            return True
+        except Exception as e:
+            log(f"Error opening Top-50 lead {pid}: {e}", "ERR")
+            return False
 
     async def connect(self):
         """Connect to Chrome via CDP and find active pages with resilient auto-retry."""
@@ -1698,13 +1809,28 @@ class AutoDialer:
     async def run(self):
         loop = asyncio.get_event_loop()
 
+        # First-launch LeadSquared API Key Prompt (for LeadRanker Top-50)
+        if not self.creds.is_configured():
+            def _test_fn(cand: LSQCredentials):
+                return LeadSquaredClient(cand).test_connection_sync(cand)
+            self.creds = await asyncio.to_thread(prompt_lsq_credentials_dialog, self.creds, _test_fn, False)
+            if self.creds and self.creds.is_configured():
+                self.lsq_client = LeadSquaredClient(self.creds)
+                self.ranker.client = self.lsq_client
+
         # Priority: CLI argument > config.json > saved session state > Page 1
         saved_page = self.load_saved_page()
         start_page = START_PAGE if START_PAGE > 1 else saved_page
         if start_page < 1:
             start_page = 1
 
-        self.ctrl = MiniController(loop, initial_page=start_page)
+        self.ctrl = MiniController(
+            loop,
+            initial_page=start_page,
+            strategy_mode=self.creds.strategy_mode,
+            on_mode_change=self._handle_mode_change,
+            on_keys_click=self._handle_keys_click,
+        )
 
         if not await self.connect():
             self.ctrl._stop()
@@ -1713,29 +1839,35 @@ class AutoDialer:
         self.ctrl.status("✅ READY")
         log("=" * 65, "INFO")
         log(f"Auto-Dialer Active | URL: {LSQ_MANAGE_URL}", "OK")
-        log(f"Starting at Page: {start_page} | Timeout: {RING_TIMEOUT}s", "INFO")
-        log(f"(Change page anytime via Controller or edit 'start_page' in config.json)", "INFO")
+        log(f"LeadRanker Top-50: {'ENABLED' if (self.lsq_client and self.creds.is_configured()) else 'GRID-ONLY'} | Mode: {self.creds.strategy_mode}", "INFO")
         log("=" * 65, "INFO")
 
         current_grid_page = start_page
         self.save_session_state(current_grid_page)
-        last_loop_ts = time.time()
 
         try:
             while not self.ctrl.stopped:
                 try:
-                    # Sleep/wake recovery: if laptop slept (> 15s gap), wait briefly and verify CDP
-                    now_ts = time.time()
-                    if now_ts - last_loop_ts > 15:
-                        log("Laptop wake-from-sleep detected! Stabilizing Chrome connection...", "WARN")
-                        self.ctrl.status("🔄 RESUMING AFTER SLEEP...")
-                        await asyncio.sleep(2.0)
-                        await self.ensure_connected()
-                    last_loop_ts = time.time()
-
                     if not await self.ensure_connected():
                         await asyncio.sleep(2)
                         continue
+
+                    # Handle API Keys update button
+                    if self._keys_update_requested:
+                        self._keys_update_requested = False
+                        def _test_fn2(cand: LSQCredentials):
+                            return LeadSquaredClient(cand).test_connection_sync(cand)
+                        new_creds = await asyncio.to_thread(prompt_lsq_credentials_dialog, self.creds, _test_fn2, True)
+                        if new_creds and new_creds.is_configured():
+                            self.creds = new_creds
+                            self.lsq_client = LeadSquaredClient(self.creds)
+                            self.ranker.client = self.lsq_client
+                            self.ranker.last_refresh_ts = 0.0
+
+                    # Update KPI display
+                    eff_mode = self.ranker.stats.resolve_effective_mode(self.creds.strategy_mode)
+                    q_len = len(self.ranker.top_queue) + len(self.ranker.overflow_queue)
+                    self.ctrl.update_kpi(self.ranker.stats.dials, self.ranker.stats.talktime_sec, q_len, eff_mode)
 
                     # Handle user jumping to a different page via controller widget
                     if self.ctrl.page_jump_requested:
@@ -1756,59 +1888,79 @@ class AutoDialer:
                         self.ctrl.resume_event.clear()
                         await self.ctrl.resume_event.wait()
                         self.ctrl.resume_event.clear()
-                        last_loop_ts = time.time()
                         continue
 
-                    # 1. Ensure we are on the grid
-                    self.ctrl.status(f"🔍 SCANNING PAGE {current_grid_page}...")
-                    await self.ensure_on_grid()
+                    # Hourly Top-50 refresh if LeadSquared API is configured
+                    if self.lsq_client and self.creds.is_configured() and self.ranker.needs_refresh():
+                        self.ctrl.status("🧠 RANKING TOP-50 LEADS...")
+                        try:
+                            await self.ranker.refresh_top_50(
+                                configured_mode=self.creds.strategy_mode,
+                                extra_excludes=EXCLUDE_SUB_STAGES,
+                                log_fn=log,
+                            )
+                        except Exception as re_err:
+                            log(f"LeadRanker sync warning (falling back to cached/grid): {re_err}", "WARN")
+                        q_len = len(self.ranker.top_queue) + len(self.ranker.overflow_queue)
+                        self.ctrl.update_kpi(self.ranker.stats.dials, self.ranker.stats.talktime_sec, q_len, eff_mode)
 
-                    # If returning to grid reset back to page 1, re-navigate to our active page
-                    if current_grid_page > 1:
-                        page_now = await self.get_current_grid_page()
-                        if page_now != current_grid_page:
-                            await self.go_to_grid_page(current_grid_page)
+                    # Try popping next Top-50 ranked lead first
+                    ranked_lead = self.ranker.pop_next_lead() if (self.lsq_client and self.creds.is_configured()) else None
+                    lead = None
 
-                    self.ctrl.set_page_display(current_grid_page)
-                    self.save_session_state(current_grid_page)
-
-                    # 2. Get matching leads on current page
-                    leads = await self.get_matching_rows()
-                    log(f"[Page {current_grid_page}] Found {len(leads)} unprocessed leads", "INFO")
-
-                    # If no leads remain on this page, advance to the next page!
-                    if not leads:
-                        self.ctrl.status(f"📄 ADVANCING FROM PAGE {current_grid_page}...")
-                        log(f"Finished leads on Page {current_grid_page}. Moving to Page {current_grid_page + 1}...", "INFO")
-                        has_next = await self.click_next_page()
-                        if has_next:
-                            current_grid_page += 1
-                            log(f"Successfully arrived at Page {current_grid_page}!", "OK")
-                            self.ctrl.status(f"📄 PAGE {current_grid_page}")
-                            self.ctrl.set_page_display(current_grid_page)
-                            self.save_session_state(current_grid_page)
-                            await asyncio.sleep(0.8)
+                    if ranked_lead:
+                        if not await self.open_ranked_lead(ranked_lead):
                             continue
-                        else:
-                            self.ctrl.status("⏳ NO MORE LEADS - WAITING 10s")
-                            log(f"Reached final grid page (Page {current_grid_page}). Waiting 10s before looping from Page 1...", "WARN")
-                            await asyncio.sleep(10)
-                            current_grid_page = 1
-                            await self.go_to_grid_page(1)
-                            self.ctrl.set_page_display(1)
-                            self.save_session_state(1)
-                            self.processed.clear()
+                        lead = {
+                            "name": ranked_lead["name"],
+                            "stage": ranked_lead.get("stage", ""),
+                            "key": ranked_lead["prospect_id"],
+                        }
+                    else:
+                        # Grid-mode fallback (when API keys skipped or API queue exhausted)
+                        self.ctrl.status(f"🔍 SCANNING PAGE {current_grid_page}...")
+                        await self.ensure_on_grid()
+
+                        if current_grid_page > 1:
+                            page_now = await self.get_current_grid_page()
+                            if page_now != current_grid_page:
+                                await self.go_to_grid_page(current_grid_page)
+
+                        self.ctrl.set_page_display(current_grid_page)
+                        self.save_session_state(current_grid_page)
+
+                        leads = await self.get_matching_rows()
+                        log(f"[Page {current_grid_page}] Found {len(leads)} unprocessed leads", "INFO")
+
+                        if not leads:
+                            self.ctrl.status(f"📄 ADVANCING FROM PAGE {current_grid_page}...")
+                            log(f"Finished leads on Page {current_grid_page}. Moving to Page {current_grid_page + 1}...", "INFO")
+                            has_next = await self.click_next_page()
+                            if has_next:
+                                current_grid_page += 1
+                                log(f"Successfully arrived at Page {current_grid_page}!", "OK")
+                                self.ctrl.status(f"📄 PAGE {current_grid_page}")
+                                self.ctrl.set_page_display(current_grid_page)
+                                self.save_session_state(current_grid_page)
+                                await asyncio.sleep(0.8)
+                                continue
+                            else:
+                                self.ctrl.status("⏳ NO MORE LEADS - WAITING 10s")
+                                log(f"Reached final grid page (Page {current_grid_page}). Waiting 10s before looping from Page 1...", "WARN")
+                                await asyncio.sleep(10)
+                                current_grid_page = 1
+                                await self.go_to_grid_page(1)
+                                self.ctrl.set_page_display(1)
+                                self.save_session_state(1)
+                                self.processed.clear()
+                                continue
+
+                        lead = leads[0]
+                        self.processed.add(lead["key"])
+                        if not await self.click_opportunity(lead):
                             continue
 
-                    # 3. Process the next lead
-                    lead = leads[0]
-                    self.processed.add(lead["key"])
-
-                    # Click the Opportunity link
-                    if not await self.click_opportunity(lead):
-                        continue
-
-                    # Check Stage, Sub Stage & Super Sub Stage before calling
+                    # Check Stage, Sub Stage & Super Sub Stage before calling (never dial Demo Done, Deferred Hot, Wave Form, Language Barrier, etc.)
                     stages = await self.get_lead_sub_stages()
                     stg = stages.get("stage", "").strip() or lead.get("stage", "").strip()
                     sub = stages.get("sub_stage", "").strip()
@@ -1836,8 +1988,9 @@ class AutoDialer:
                     if should_skip:
                         log(f"🚫 SKIPPING LEAD ({lead['name']}): {skip_reason}", "WARN")
                         self.ctrl.status(f"🚫 SKIPPED ({sub or super_sub or stg})")
-                        await asyncio.sleep(0.5)
-                        await self.return_to_grid()
+                        if not ranked_lead:
+                            await asyncio.sleep(0.5)
+                            await self.return_to_grid()
                         continue
 
                     # 4. Click the phone number & confirm
@@ -1845,7 +1998,8 @@ class AutoDialer:
                         log("Skipping lead - phone link unavailable", "WARN")
                         self.dnp += 1
                         self.ctrl.stats(self.dialed, self.connected, self.dnp)
-                        await self.return_to_grid()
+                        if not ranked_lead:
+                            await self.return_to_grid()
                         continue
 
                     self.dialed += 1
@@ -1855,8 +2009,9 @@ class AutoDialer:
                     await asyncio.sleep(0.8)
                     result = await self.monitor_call()
 
-                    # 6. Handle Call Result
+                    # 6. Handle Call Result & Feed Outcome to LeadRanker
                     if result == "CONNECTED":
+                        call_connected_at = time.time()
                         log("=" * 65, "OK")
                         log(f"📞 CALL STATUS: ANSWER — AUTO-PAUSED ON LEAD: {lead['name']}", "OK")
                         log("👉 Auto-dialer paused. Talk to lead and save disposition in LeadSquared.", "INFO")
@@ -1865,19 +2020,25 @@ class AutoDialer:
                         self.ctrl.stats(self.dialed, self.connected, self.dnp)
                         play_connected_chime()
                         await self.wait_for_disposition()
-                        await self.return_to_grid()
+                        talk_sec = max(1, int(time.time() - call_connected_at))
+                        self.ranker.record_call_outcome(ranked_lead, connected=True, talk_sec=talk_sec)
+                        if not ranked_lead:
+                            await self.return_to_grid()
 
                     elif result in ("DNP", "TIMEOUT"):
                         log(f"CALL {result}: {lead['name']}", "WARN")
                         self.dnp += 1
                         self.ctrl.stats(self.dialed, self.connected, self.dnp)
                         self.ctrl.status(f"❌ {result}")
+                        self.ranker.record_call_outcome(ranked_lead, connected=False, talk_sec=0)
                         await asyncio.sleep(DELAY_AFTER_DNP)
-                        await self.return_to_grid()
+                        if not ranked_lead:
+                            await self.return_to_grid()
 
                     elif result == "SKIPPED":
                         log(f"LEAD SKIPPED: {lead['name']}", "WARN")
-                        await self.return_to_grid()
+                        if not ranked_lead:
+                            await self.return_to_grid()
 
                     # Keep Python memory footprint lean on low-spec systems
                     if self.dialed % 15 == 0:
