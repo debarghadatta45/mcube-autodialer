@@ -32,6 +32,7 @@ DAILY_STATS_PATH = os.path.join(get_vault_dir(), "daily_stats.json")
 ACTIVITY_CACHE_PATH = os.path.join(get_vault_dir(), "activity_cache.json")
 RECENT_CALLS_PATH = os.path.join(get_vault_dir(), "recent_calls.json")
 PHONE_COOLDOWN_SECONDS = 7200  # 2-hour cooldown per 10-digit phone number
+FEATURE_SCHEMA_VERSION = 2
 
 HARD_EXCLUDE_KEYWORDS = [
     "open - demo done",
@@ -337,12 +338,17 @@ class LeadRanker:
         default_hours = {str(h): _default_ist_hour_affinity(h) for h in range(24)}
         default_signals = {
             "demo_booked": 1.55,
+            "jee_neet_url": 1.15,
             "demo_requested": 0.85,
             "checkout": 0.95,
             "product_page": 0.35,
             "inbound": 0.70,
             "warmup": 0.55,
             "website": 0.45,
+            "grade_11": 0.75,
+            "grade_13": 0.50,
+            "grade_12": 0.25,
+            "board_cbse": 0.55,
         }
         if os.path.exists(WEIGHTS_PATH):
             try:
@@ -439,6 +445,56 @@ class LeadRanker:
 
         return False
 
+    @staticmethod
+    def _classify_grade(grade_raw: str) -> int:
+        """
+        Rank LSQ mx_Grade: 11th highest (3) > 13th (2) > 12th (1) > other (0).
+        No Repeater/Dropper grade exists in LSQ.
+        """
+        g = (grade_raw or "").strip().lower()
+        if not g:
+            return 0
+        if re.search(r"\b11(?:th)?\b|\bxi\b", g):
+            return 3
+        if re.search(r"\b13(?:th)?\b|\bxiii\b", g):
+            return 2
+        if re.search(r"\b12(?:th)?\b|\bxii\b", g):
+            return 1
+        return 0
+
+    @staticmethod
+    def _classify_board(board_raw: str) -> int:
+        """Rank LSQ mx_Board: CBSE highest (2) > other known board (1) > blank (0)."""
+        b = (board_raw or "").strip().lower()
+        if not b:
+            return 0
+        if "cbse" in b:
+            return 2
+        return 1
+
+    @staticmethod
+    def _activity_text_blob(act: Dict[str, Any]) -> str:
+        """Flatten activity name, notes, and URL/data payloads for URL/intent matching."""
+        parts: List[str] = []
+        for k in ("ActivityName", "EventName", "ActivityType", "ActivityNote", "URL", "PageURL", "SourceURL"):
+            v = act.get(k)
+            if v:
+                parts.append(str(v))
+        for k in ("ActivityData", "Data", "Fields"):
+            v = act.get(k)
+            if isinstance(v, str):
+                parts.append(v)
+            elif isinstance(v, (dict, list)):
+                try:
+                    parts.append(json.dumps(v, ensure_ascii=False))
+                except Exception:
+                    pass
+        return " ".join(parts).lower()
+
+    @staticmethod
+    def _has_jee_neet_url(text_low: str) -> bool:
+        return bool(re.search(r"\b(?:jee|neet)\b|/(?:jee|neet)|(?:jee|neet)[-_]", text_low))
+
     def extract_features(self, lead: Dict[str, Any], activities: List[Dict[str, Any]]) -> Dict[str, Any]:
         now_utc = datetime.now(timezone.utc)
         now_ist = _ist_now()
@@ -448,6 +504,7 @@ class LeadRanker:
 
         demo_booked_hard = 0
         demo_requested_soft = 0
+        jee_neet_url_count = 0
         abandoned_checkout_count = 0
         product_landing_count = 0
         total_calls = 0
@@ -467,6 +524,7 @@ class LeadRanker:
             act_name = str(act.get("ActivityName") or act.get("EventName") or act.get("ActivityType") or "").strip()
             act_low = act_name.lower()
             act_note = str(act.get("ActivityNote") or "").lower()
+            act_blob = self._activity_text_blob(act)
             act_dt = _parse_dt(act.get("ActivityDate") or act.get("CreatedOn"))
 
             is_hi = False
@@ -475,6 +533,10 @@ class LeadRanker:
                 is_hi = True
             elif act_low in DEMO_REQUESTED_ACTIVITY_NAMES:
                 demo_requested_soft += 1
+                is_hi = True
+
+            if self._has_jee_neet_url(act_blob):
+                jee_neet_url_count += 1
                 is_hi = True
 
             if any(k in act_low or k in act_note for k in ("checkout", "payment", "cart", "buy now", "not paid order")):
@@ -519,8 +581,13 @@ class LeadRanker:
 
         source = str(lead.get("mx_Channel_Source") or "").upper()
         grade = str(lead.get("mx_Grade") or "")
+        board = str(lead.get("mx_Board") or "")
         stream = str(lead.get("mx_Stream") or "")
         city = str(lead.get("mx_City") or "")
+        notes_low = str(lead.get("Notes") or "").lower()
+
+        grade_rank = self._classify_grade(grade)
+        board_rank = self._classify_board(board)
 
         # Pass-1 enrichment from Lead object's max activity fields (when activities not fetched yet)
         if not activities:
@@ -534,6 +601,8 @@ class LeadRanker:
                 abandoned_checkout_count = max(abandoned_checkout_count, 1)
             elif any(k in max_act_name for k in ("landing", "product", "course", "pricing")):
                 product_landing_count = max(product_landing_count, 1)
+            if self._has_jee_neet_url(max_act_name) or self._has_jee_neet_url(notes_low):
+                jee_neet_url_count = max(jee_neet_url_count, 1)
             if max_act_dt and hours_since_hi >= 999.0:
                 hours_since_hi = max(0.05, (now_utc - max_act_dt).total_seconds() / 3600.0)
 
@@ -545,6 +614,7 @@ class LeadRanker:
             "last_dial_window": last_dial_window,
             "demo_booked_hard": demo_booked_hard,
             "demo_requested_soft": demo_requested_soft,
+            "jee_neet_url_count": jee_neet_url_count,
             "abandoned_checkout_count": abandoned_checkout_count,
             "product_landing_count": product_landing_count,
             "total_calls": total_calls,
@@ -556,7 +626,8 @@ class LeadRanker:
             "is_website_source": 1 if "WEBSITE" in source else 0,
             "has_stream": 1 if stream.strip() else 0,
             "has_city": 1 if city.strip() else 0,
-            "has_senior_grade": 1 if any(g in grade for g in ("11", "12", "Dropper", "Repeater")) else 0,
+            "grade_rank": grade_rank,
+            "board_rank": board_rank,
         }
 
     def score_features(self, feat: Dict[str, Any], effective_mode: str) -> Tuple[float, float, float, List[str]]:
@@ -599,6 +670,10 @@ class LeadRanker:
         logit = -1.15
         reasons: List[str] = []
 
+        if feat.get("jee_neet_url_count", 0) > 0:
+            logit += min(1.50, (sw["jee_neet_url"] + 0.15 * (feat["jee_neet_url_count"] - 1)) * intent_mult)
+            reasons.append("JEE/NEET URL")
+
         if feat["demo_booked_hard"] > 0:
             logit += sw["demo_booked"] * intent_mult
             reasons.append("Demo Booked")
@@ -625,14 +700,32 @@ class LeadRanker:
             logit += 0.65 * math.exp(-lam * feat["lead_age_hours"])
             reasons.append("Fresh Untouched")
 
+        # Grade priority: 11th (highest) > 13th > 12th
+        grade_rank = feat.get("grade_rank", 0)
+        if grade_rank == 3:
+            logit += sw["grade_11"]
+            reasons.append("Grade 11")
+        elif grade_rank == 2:
+            logit += sw["grade_13"]
+            reasons.append("Grade 13")
+        elif grade_rank == 1:
+            logit += sw["grade_12"]
+            reasons.append("Grade 12")
+
+        # Board priority: CBSE highest > other board
+        board_rank = feat.get("board_rank", 0)
+        if board_rank == 2:
+            logit += sw["board_cbse"]
+            reasons.append("CBSE")
+        elif board_rank == 1:
+            logit += 0.10
+
         if feat["is_website_source"]:
             logit += sw["website"]
             reasons.append("WEBSITE")
         if feat["has_stream"]:
             logit += 0.35
         if feat["has_city"]:
-            logit += 0.20
-        if feat["has_senior_grade"]:
             logit += 0.20
         if feat["calls_over_4min"] > 0:
             logit += 0.30
@@ -707,7 +800,7 @@ class LeadRanker:
                 pid = str(ld["ProspectID"])
                 mod = str(ld.get("LeadLastModifiedOn") or "")
                 cached = self.activity_cache.get(pid)
-                if not cached or cached.get("mod") != mod:
+                if not cached or cached.get("mod") != mod or cached.get("v") != FEATURE_SCHEMA_VERSION:
                     to_fetch.append(ld)
                 if len(to_fetch) >= 25:
                     break
@@ -724,10 +817,10 @@ class LeadRanker:
                     try:
                         acts = await self.client.fetch_lead_activities(pid, max_items=25)
                         feat = self.extract_features(ld_item, acts)
-                        self.activity_cache[pid] = {"mod": mod, "feat": feat}
+                        self.activity_cache[pid] = {"mod": mod, "v": FEATURE_SCHEMA_VERSION, "feat": feat}
                     except Exception:
-                        if pid not in self.activity_cache:
-                            self.activity_cache[pid] = {"mod": mod, "feat": self.extract_features(ld_item, [])}
+                        if pid not in self.activity_cache or self.activity_cache[pid].get("v") != FEATURE_SCHEMA_VERSION:
+                            self.activity_cache[pid] = {"mod": mod, "v": FEATURE_SCHEMA_VERSION, "feat": self.extract_features(ld_item, [])}
                     done_cnt += 1
                     if status_fn and (done_cnt % 5 == 0 or done_cnt == total_cnt):
                         status_fn(f"🧠 RANKING TOP-50 ({done_cnt}/{total_cnt})...")
@@ -745,7 +838,11 @@ class LeadRanker:
                     continue
 
                 cached = self.activity_cache.get(pid)
-                feat = cached["feat"] if cached else self.extract_features(ld, [])
+                feat = (
+                    cached["feat"]
+                    if (cached and cached.get("v") == FEATURE_SCHEMA_VERSION)
+                    else self.extract_features(ld, [])
+                )
                 # Also skip if LSQ activity shows a dial within the last 2 hours
                 if feat.get("last_dial_hours_ago", 999.0) < 2.0:
                     continue
@@ -874,6 +971,8 @@ class LeadRanker:
             delta = 0.05 if (connected and talk_sec >= 240) else (-0.015 if not connected else 0.01)
             if feat.get("demo_booked_hard", 0) > 0:
                 sw["demo_booked"] = round(max(0.4, min(2.5, sw["demo_booked"] + delta)), 4)
+            if feat.get("jee_neet_url_count", 0) > 0:
+                sw["jee_neet_url"] = round(max(0.4, min(2.5, sw["jee_neet_url"] + delta)), 4)
             if feat.get("abandoned_checkout_count", 0) > 0:
                 sw["checkout"] = round(max(0.3, min(2.0, sw["checkout"] + delta)), 4)
             if feat.get("is_website_source", 0) > 0:

@@ -323,6 +323,7 @@ class MiniController:
         self.stopped = False
         self.paused = False
         self.retry_connect_requested = False
+        self.refresh_ranks_requested = False
         self.customer_answered = asyncio.Event()
         self.skip_lead = asyncio.Event()
         self.disposition_done = asyncio.Event()
@@ -405,6 +406,16 @@ class MiniController:
                 command=self._cycle_strategy_mode,
             )
             self._mode_btn.pack(side=tk.LEFT, expand=True, fill=tk.X, padx=(0, 3))
+
+            tk.Button(
+                rank_frame,
+                text="🔄 Refresh",
+                font=("Segoe UI", 8, "bold"),
+                bg="#94E2D5",
+                fg="#11111B",
+                cursor="hand2",
+                command=self._on_refresh_ranks,
+            ).pack(side=tk.LEFT, padx=(0, 3))
 
             tk.Button(
                 rank_frame,
@@ -521,6 +532,10 @@ class MiniController:
     def _on_retry_connect(self):
         self.status("🔄 Connecting to Chrome on port 9222...")
         self.retry_connect_requested = True
+
+    def _on_refresh_ranks(self):
+        self.status("🧠 Refreshing rankings...")
+        self.refresh_ranks_requested = True
 
     def _on_jump_page(self):
         try:
@@ -679,6 +694,30 @@ class AutoDialer:
     def _handle_keys_click(self):
         self._keys_update_requested = True
 
+    async def _handle_manual_rank_refresh(self, eff_mode: str):
+        """Force an immediate Top-50 ranking refresh when requested by the user."""
+        self.ctrl.refresh_ranks_requested = False
+        if not (self.lsq_client and self.creds.is_configured()):
+            log("Manual ranking refresh skipped: LeadSquared API keys not configured.", "WARN")
+            self.ctrl.status("⚠️ SET API KEYS TO RANK")
+            return
+        self.ctrl.status("🧠 MANUAL RANKING REFRESH...")
+        log("Manual ranking refresh requested by user...", "INFO")
+        self.ranker.last_refresh_ts = 0.0
+        self.ranker.dialed_in_cycle.clear()
+        try:
+            cnt = await self.ranker.refresh_top_50(
+                configured_mode=self.creds.strategy_mode,
+                extra_excludes=EXCLUDE_SUB_STAGES,
+                log_fn=log,
+                status_fn=self.ctrl.status,
+            )
+            log(f"Manual ranking refresh complete: {cnt} leads queued.", "OK")
+        except Exception as re_err:
+            log(f"Manual ranking refresh error: {re_err}", "WARN")
+        q_len = len(self.ranker.top_queue) + len(self.ranker.overflow_queue)
+        self.ctrl.update_kpi(self.ranker.stats.dials, self.ranker.stats.talktime_sec, q_len, eff_mode)
+
     async def open_ranked_lead(self, item: dict) -> str:
         """
         Resolve the relevant OpportunityId for a Top-50 ranked Lead and navigate directly
@@ -711,6 +750,10 @@ class AutoDialer:
             else:
                 url = f"https://in21.leadsquared.com/LeadManagement/LeadDetails?LeadID={pid}"
             await self.lsq.goto(url, wait_until="domcontentloaded", timeout=15000)
+            if await self._is_lsq_login_page():
+                log("LeadSquared redirected to login — pausing before dialing.", "WARN")
+                self.ctrl.status("🔑 LOG IN TO LEADSQUARED (NO CALLS)")
+                return "ERR"
             try:
                 await self.lsq.wait_for_selector("a[onclick*='onLeadDetailsNumberClick'], a:has-text('+91')", timeout=6000)
             except Exception:
@@ -855,20 +898,55 @@ class AutoDialer:
             except Exception:
                 pass
 
+    async def _is_lsq_login_page(self) -> bool:
+        """Return True if self.lsq is absent, closed, on a login URL, or showing a login form."""
+        if not self.lsq or self.lsq.is_closed():
+            return True
+        url = (self.lsq.url or "").lower()
+        if (
+            not url
+            or "about:blank" in url
+            or "identity.leadsquared.com" in url
+            or "/login" in url
+            or "/signin" in url
+            or "account/login" in url
+            or "leadsquared.com" not in url
+        ):
+            return True
+        try:
+            return bool(
+                await self.lsq.evaluate("""() => {
+                    const pwd = document.querySelector('input[type="password"]:not([disabled])');
+                    if (pwd && pwd.offsetParent !== null) return true;
+                    const t = (document.title || '').toLowerCase();
+                    if (t.includes('sign in') || t.includes('log in') || t.includes('login')) return true;
+                    const bodyTxt = (document.body ? document.body.innerText : '').slice(0, 800).toLowerCase();
+                    return bodyTxt.includes('sign in to your account') || bodyTxt.includes('forgot password');
+                }""")
+            )
+        except Exception:
+            return True
+
+    async def ensure_lsq_logged_in(self) -> bool:
+        """Block dialing until LeadSquared is logged in."""
+        await self.find_pages()
+        warned = False
+        while not self.ctrl.stopped:
+            if self.ctrl.paused:
+                return False
+            if not await self._is_lsq_login_page():
+                return True
+            self.ctrl.status("🔑 LOG IN TO LEADSQUARED (NO CALLS)")
+            if not warned:
+                log("LeadSquared not logged in — no calls will be dialed until login completes.", "WARN")
+                warned = True
+            await asyncio.sleep(2)
+            await self.find_pages()
+        return False
+
     async def ensure_on_grid(self):
         """Ensure self.lsq is logged in and on the Opportunity Management grid."""
-        await self.find_pages()
-
-        # Check if LeadSquared requires login
-        while not self.ctrl.stopped:
-            url = self.lsq.url.lower() if self.lsq else ""
-            if "identity.leadsquared.com" in url or "login" in url:
-                self.ctrl.status("🔑 PLEASE LOG IN TO LEADSQUARED")
-                log("LeadSquared login required. Please enter credentials in Chrome...", "WARN")
-                await asyncio.sleep(2)
-                await self.find_pages()
-                continue
-            break
+        await self.ensure_lsq_logged_in()
 
         # Check if MCUBE requires login
         while not self.ctrl.stopped and self.mcube and not self.mcube.is_closed():
@@ -1973,13 +2051,28 @@ class AutoDialer:
                         self.save_session_state(current_grid_page)
                         await asyncio.sleep(1)
 
-                    # Handle pause
+                    # Handle pause (still allow manual ranking refresh while paused)
                     if self.ctrl.paused:
                         self.ctrl.status("⏸️ PAUSED")
                         log("Auto-Dialer paused. Click Pause again to resume.", "WARN")
                         self.ctrl.resume_event.clear()
-                        await self.ctrl.resume_event.wait()
+                        while self.ctrl.paused and not self.ctrl.stopped:
+                            if self.ctrl.refresh_ranks_requested:
+                                await self._handle_manual_rank_refresh(eff_mode)
+                                self.ctrl.status("⏸️ PAUSED (RANKINGS REFRESHED)")
+                            try:
+                                await asyncio.wait_for(self.ctrl.resume_event.wait(), timeout=0.5)
+                            except asyncio.TimeoutError:
+                                continue
                         self.ctrl.resume_event.clear()
+                        continue
+
+                    # Handle manual Refresh Rankings button
+                    if self.ctrl.refresh_ranks_requested:
+                        await self._handle_manual_rank_refresh(eff_mode)
+
+                    # Do NOT dial any calls until LeadSquared is logged in
+                    if not await self.ensure_lsq_logged_in():
                         continue
 
                     # Hourly Top-50 refresh if LeadSquared API is configured
