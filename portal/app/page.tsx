@@ -462,8 +462,46 @@ export default function Home() {
                   Smart Connect Pause
                 </div>
                 <p className="text-xs text-slate-300 leading-relaxed">
-                  When the customer answers, the dialer automatically pauses so you can speak and save disposition before moving to the next lead.
+                  When the customer answers or the MCUBE Disposition Form opens, the dialer auto-pauses and auto-resumes once disposition is submitted.
                 </p>
+              </div>
+            </div>
+
+            {/* What's New in v4.1 */}
+            <div className="pt-4 border-t border-slate-800/80 space-y-3">
+              <div className="flex items-center justify-between flex-wrap gap-2">
+                <span className="text-xs font-extrabold uppercase tracking-wider text-amber-400 flex items-center gap-1.5">
+                  <Sparkles className="w-4 h-4" /> What&apos;s New in v4.1
+                </span>
+                <span className="text-[11px] px-2.5 py-0.5 rounded-full bg-emerald-500/10 text-emerald-300 border border-emerald-500/20 font-semibold">
+                  Latest Build Included
+                </span>
+              </div>
+              <div className="grid sm:grid-cols-2 lg:grid-cols-4 gap-3">
+                <div className="p-3.5 rounded-xl bg-slate-950/80 border border-slate-800 space-y-1">
+                  <div className="text-xs font-bold text-white">🧠 Smart Top-50 Ranking</div>
+                  <p className="text-[11px] text-slate-400 leading-relaxed">
+                    Prioritizes <strong>Grade 11 &gt; 13 &gt; 12</strong>, gives highest preference to <strong>CBSE</strong>, and boosts leads visiting <strong>JEE / NEET URLs</strong>.
+                  </p>
+                </div>
+                <div className="p-3.5 rounded-xl bg-slate-950/80 border border-slate-800 space-y-1">
+                  <div className="text-xs font-bold text-white">⏱️ 2-Hour Phone Cooldown</div>
+                  <p className="text-[11px] text-slate-400 leading-relaxed">
+                    Prevents re-dialing any 10-digit number within 2 hours and ranks fresh leads from the Top-50 queue instead.
+                  </p>
+                </div>
+                <div className="p-3.5 rounded-xl bg-slate-950/80 border border-slate-800 space-y-1">
+                  <div className="text-xs font-bold text-white">🔄 Manual Rank Refresh</div>
+                  <p className="text-[11px] text-slate-400 leading-relaxed">
+                    One-click <strong>Refresh</strong> button on the floating controller to re-fetch and re-rank Top-50 leads anytime.
+                  </p>
+                </div>
+                <div className="p-3.5 rounded-xl bg-slate-950/80 border border-slate-800 space-y-1">
+                  <div className="text-xs font-bold text-white">🔐 LSQ Login Guard</div>
+                  <p className="text-[11px] text-slate-400 leading-relaxed">
+                    Automatically holds all dialing until LeadSquared is logged in, preventing skipped or misrouted calls.
+                  </p>
+                </div>
               </div>
             </div>
           </div>
@@ -579,7 +617,7 @@ export default function Home() {
                     <ShieldCheck className="w-4 h-4 text-emerald-400" />
                     <strong>Code Security:</strong> Pre-compiled binary release. No Python source code exposed.
                   </span>
-                  <span className="text-[11px] text-slate-500 font-mono">v4.0.0 Production</span>
+                  <span className="text-[11px] text-slate-500 font-mono">v4.1.0 Production</span>
                 </div>
 
                 {/* OS Toggle Selector */}
@@ -630,17 +668,10 @@ export default function Home() {
                         href={`/api/download?email=${encodeURIComponent(registeredUser?.email || formData.email)}&os=windows`}
                         className="w-full py-3.5 rounded-xl bg-gradient-to-r from-cyan-600 to-blue-600 hover:from-cyan-500 hover:to-blue-500 text-white font-extrabold text-base flex items-center justify-center gap-2 shadow-lg shadow-cyan-500/20 transition"
                       >
-                        <Download className="w-5 h-5" /> Download Windows App (.exe)
+                        <Download className="w-5 h-5" /> Download Windows App v4.1 (.exe)
                       </a>
-                      <div className="flex items-center justify-center gap-4 text-xs text-slate-400 pt-1">
-                        <a
-                          href="https://github.com/debarghadatta45/mcube-autodialer/releases/download/v4.0.0/MCUBE_AutoDialer.exe"
-                          target="_blank"
-                          rel="noreferrer"
-                          className="hover:text-slate-200 inline-flex items-center gap-1 transition"
-                        >
-                          Direct Mirror (.exe) <ExternalLink className="w-3 h-3" />
-                        </a>
+                      <div className="text-center text-[11px] text-slate-400 pt-1">
+                        Includes Smart Top-50 LeadRanker (11 &gt; 13 &gt; 12, CBSE, JEE/NEET URLs), 2h Cooldown, Manual Refresh &amp; LSQ Login Guard.
                       </div>
                     </div>
                   </div>
