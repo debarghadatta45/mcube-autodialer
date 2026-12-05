@@ -617,7 +617,7 @@ export default function Home() {
                     <ShieldCheck className="w-4 h-4 text-emerald-400" />
                     <strong>Code Security:</strong> Pre-compiled binary release. No Python source code exposed.
                   </span>
-                  <span className="text-[11px] text-slate-500 font-mono">v4.1.0 Production</span>
+                  <span className="text-[11px] text-slate-500 font-mono">v4.1.1 Production</span>
                 </div>
 
                 {/* OS Toggle Selector */}

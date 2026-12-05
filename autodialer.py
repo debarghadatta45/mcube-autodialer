@@ -681,6 +681,7 @@ class AutoDialer:
         self.dnp = 0
         self.processed = set()
         self.current_phone = ""
+        self._call_answer_ts = 0.0
         self.creds: LSQCredentials = load_credentials()
         self.lsq_client: Optional[LeadSquaredClient] = LeadSquaredClient(self.creds) if self.creds.is_configured() else None
         self.ranker: LeadRanker = LeadRanker(self.lsq_client)
@@ -1466,6 +1467,7 @@ class AutoDialer:
         self.ctrl.status("⏳ WAITING FOR AGENT ACCEPT...")
         self.ctrl.customer_answered.clear()
         self.ctrl.skip_lead.clear()
+        self._call_answer_ts = 0.0
 
         await self.find_pages()
 
@@ -1518,6 +1520,8 @@ class AutoDialer:
 
             if self.ctrl.customer_answered.is_set():
                 log("Customer Answer confirmed via Controller!", "OK")
+                if not self._call_answer_ts:
+                    self._call_answer_ts = time.time()
                 return "CONNECTED"
 
             if self.ctrl.skip_lead.is_set():
@@ -1528,6 +1532,8 @@ class AutoDialer:
             status = await self.check_call_status()
             if status == "ANSWER":
                 saw_on_call = True
+                if not self._call_answer_ts:
+                    self._call_answer_ts = time.time()
                 log("📞 CALL STATUS: ANSWER / DISPOSITION CONFIRMED — AUTO-PAUSED!", "OK")
                 return "CONNECTED"
             elif status == "HANGUP":
@@ -2203,7 +2209,7 @@ class AutoDialer:
 
                     # 6. Handle Call Result & Feed Outcome to LeadRanker
                     if result == "CONNECTED":
-                        call_connected_at = time.time()
+                        call_connected_at = self._call_answer_ts or time.time()
                         log("=" * 65, "OK")
                         log(f"📞 CALL STATUS: ANSWER — AUTO-PAUSED ON LEAD: {lead['name']}", "OK")
                         log("👉 Auto-dialer paused. Talk to lead and save disposition in LeadSquared.", "INFO")
@@ -2212,8 +2218,17 @@ class AutoDialer:
                         self.ctrl.stats(self.dialed, self.connected, self.dnp)
                         play_connected_chime()
                         await self.wait_for_disposition()
-                        talk_sec = max(1, int(time.time() - call_connected_at))
+                        fallback_talk_sec = max(1, int(time.time() - call_connected_at))
+                        lsq_talk_sec = 0
+                        if self.lsq_client and self.creds.is_configured() and lead.get("key"):
+                            await asyncio.sleep(1.0)
+                            lsq_talk_sec = await self.ranker.fetch_latest_call_duration_sec(lead["key"])
+                        talk_sec = lsq_talk_sec if lsq_talk_sec > 0 else fallback_talk_sec
+                        src_lbl = "LSQ/MCUBE" if lsq_talk_sec > 0 else "Timer"
+                        log(f"⏱️ Talktime recorded: {talk_sec}s ({src_lbl})", "INFO")
                         self.ranker.record_call_outcome(ranked_lead, connected=True, talk_sec=talk_sec)
+                        q_len = len(self.ranker.top_queue) + len(self.ranker.overflow_queue)
+                        self.ctrl.update_kpi(self.ranker.stats.dials, self.ranker.stats.talktime_sec, q_len, eff_mode)
                         if not ranked_lead:
                             await self.return_to_grid()
 

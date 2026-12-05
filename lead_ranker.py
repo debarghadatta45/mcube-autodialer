@@ -32,7 +32,7 @@ DAILY_STATS_PATH = os.path.join(get_vault_dir(), "daily_stats.json")
 ACTIVITY_CACHE_PATH = os.path.join(get_vault_dir(), "activity_cache.json")
 RECENT_CALLS_PATH = os.path.join(get_vault_dir(), "recent_calls.json")
 PHONE_COOLDOWN_SECONDS = 7200  # 2-hour cooldown per 10-digit phone number
-FEATURE_SCHEMA_VERSION = 2
+FEATURE_SCHEMA_VERSION = 3
 
 HARD_EXCLUDE_KEYWORDS = [
     "open - demo done",
@@ -339,9 +339,12 @@ class LeadRanker:
         default_signals = {
             "demo_booked": 1.55,
             "jee_neet_url": 1.15,
+            "pricing_page": 0.90,
             "demo_requested": 0.85,
             "checkout": 0.95,
-            "product_page": 0.35,
+            "product_page": 0.45,
+            "paid_intent": 0.55,
+            "engagement_pod": 0.45,
             "inbound": 0.70,
             "warmup": 0.55,
             "website": 0.45,
@@ -474,17 +477,21 @@ class LeadRanker:
 
     @staticmethod
     def _activity_text_blob(act: Dict[str, Any]) -> str:
-        """Flatten activity name, notes, and URL/data payloads for URL/intent matching."""
+        """Flatten activity name, notes, ActivityFields (URLs/custom fields), and Data payloads."""
         parts: List[str] = []
         for k in ("ActivityName", "EventName", "ActivityType", "ActivityNote", "URL", "PageURL", "SourceURL"):
             v = act.get(k)
             if v:
                 parts.append(str(v))
-        for k in ("ActivityData", "Data", "Fields"):
+        for k in ("ActivityFields", "ActivityData", "Data", "Fields"):
             v = act.get(k)
             if isinstance(v, str):
                 parts.append(v)
-            elif isinstance(v, (dict, list)):
+            elif isinstance(v, dict):
+                for dv in v.values():
+                    if dv is not None and str(dv).strip():
+                        parts.append(str(dv))
+            elif isinstance(v, list):
                 try:
                     parts.append(json.dumps(v, ensure_ascii=False))
                 except Exception:
@@ -494,6 +501,15 @@ class LeadRanker:
     @staticmethod
     def _has_jee_neet_url(text_low: str) -> bool:
         return bool(re.search(r"\b(?:jee|neet)\b|/(?:jee|neet)|(?:jee|neet)[-_]", text_low))
+
+    @staticmethod
+    def _has_pricing_signal(text_low: str) -> bool:
+        return bool(
+            re.search(
+                r"\b(?:pricing|price|fees?|scholarship|emi)\b|plan=|show_bn=|/course/",
+                text_low,
+            )
+        )
 
     def extract_features(self, lead: Dict[str, Any], activities: List[Dict[str, Any]]) -> Dict[str, Any]:
         now_utc = datetime.now(timezone.utc)
@@ -505,8 +521,11 @@ class LeadRanker:
         demo_booked_hard = 0
         demo_requested_soft = 0
         jee_neet_url_count = 0
+        pricing_page_count = 0
         abandoned_checkout_count = 0
         product_landing_count = 0
+        paid_intent_count = 0
+        engagement_pod_count = 0
         total_calls = 0
         answered_calls = 0
         inbound_answered_calls = 0
@@ -528,7 +547,7 @@ class LeadRanker:
             act_dt = _parse_dt(act.get("ActivityDate") or act.get("CreatedOn"))
 
             is_hi = False
-            if act_low in DEMO_BOOKED_ACTIVITY_NAMES or "d-1 activity" in act_low:
+            if act_low in DEMO_BOOKED_ACTIVITY_NAMES:
                 demo_booked_hard += 1
                 is_hi = True
             elif act_low in DEMO_REQUESTED_ACTIVITY_NAMES:
@@ -539,10 +558,24 @@ class LeadRanker:
                 jee_neet_url_count += 1
                 is_hi = True
 
+            if self._has_pricing_signal(act_blob):
+                pricing_page_count += 1
+                is_hi = True
+
+            if "paid activity" in act_low:
+                paid_intent_count += 1
+                is_hi = True
+
+            if "engagement_pod" in act_low or "d-1 activity" in act_low or "tp_daily" in act_blob:
+                engagement_pod_count += 1
+                is_hi = True
+
             if any(k in act_low or k in act_note for k in ("checkout", "payment", "cart", "buy now", "not paid order")):
                 abandoned_checkout_count += 1
                 is_hi = True
-            elif any(k in act_low for k in ("landing", "product", "course", "pricing", "brochure")):
+            elif str(act.get("EventCode") or "") == "211" or any(
+                k in act_low for k in ("landing", "product", "course", "pricing", "brochure")
+            ):
                 product_landing_count += 1
                 is_hi = True
 
@@ -615,8 +648,11 @@ class LeadRanker:
             "demo_booked_hard": demo_booked_hard,
             "demo_requested_soft": demo_requested_soft,
             "jee_neet_url_count": jee_neet_url_count,
+            "pricing_page_count": pricing_page_count,
             "abandoned_checkout_count": abandoned_checkout_count,
             "product_landing_count": product_landing_count,
+            "paid_intent_count": paid_intent_count,
+            "engagement_pod_count": engagement_pod_count,
             "total_calls": total_calls,
             "answered_calls": answered_calls,
             "inbound_answered_calls": inbound_answered_calls,
@@ -674,6 +710,10 @@ class LeadRanker:
             logit += min(1.50, (sw["jee_neet_url"] + 0.15 * (feat["jee_neet_url_count"] - 1)) * intent_mult)
             reasons.append("JEE/NEET URL")
 
+        if feat.get("pricing_page_count", 0) > 0:
+            logit += min(1.20, (sw["pricing_page"] + 0.12 * (feat["pricing_page_count"] - 1)) * intent_mult)
+            reasons.append("Pricing/Plan View")
+
         if feat["demo_booked_hard"] > 0:
             logit += sw["demo_booked"] * intent_mult
             reasons.append("Demo Booked")
@@ -686,9 +726,17 @@ class LeadRanker:
             reasons.append("Checkout Intent")
 
         if feat["product_landing_count"] > 0:
-            logit += min(0.70, feat["product_landing_count"] * sw["product_page"] * intent_mult)
-            if not feat["abandoned_checkout_count"]:
-                reasons.append("Product Intent")
+            logit += min(0.85, feat["product_landing_count"] * sw["product_page"] * intent_mult)
+            if not feat["abandoned_checkout_count"] and not feat.get("pricing_page_count"):
+                reasons.append("Product Page")
+
+        if feat.get("paid_intent_count", 0) > 0:
+            logit += min(0.80, feat["paid_intent_count"] * sw["paid_intent"] * intent_mult)
+            reasons.append("Paid Ad Signup")
+
+        if feat.get("engagement_pod_count", 0) > 0:
+            logit += min(0.75, feat["engagement_pod_count"] * sw["engagement_pod"] * intent_mult)
+            reasons.append("Active POD/App")
 
         if feat["inbound_answered_calls"] >= 1:
             logit += sw["inbound"]
@@ -926,7 +974,7 @@ class LeadRanker:
             mod = str(ld.get("LeadLastModifiedOn") or "")
             try:
                 acts = await self.client.fetch_lead_activities(pid, max_items=25)
-                self.activity_cache[pid] = {"mod": mod, "feat": self.extract_features(ld, acts)}
+                self.activity_cache[pid] = {"mod": mod, "v": FEATURE_SCHEMA_VERSION, "feat": self.extract_features(ld, acts)}
             except Exception:
                 pass
             await asyncio.sleep(0.75)
@@ -957,7 +1005,7 @@ class LeadRanker:
         return None
 
     def record_call_outcome(self, lead_item: Optional[Dict[str, Any]], connected: bool, talk_sec: int = 0) -> None:
-        """Update daily KPI stats and online Bayesian weights after each call."""
+        """Update daily KPI stats and online self-learning weights after each call."""
         self.stats.record_dial(connected, talk_sec)
 
         hour_key = str(_ist_now().hour)
@@ -968,17 +1016,77 @@ class LeadRanker:
         if lead_item and isinstance(lead_item.get("feat"), dict):
             feat = lead_item["feat"]
             sw = self.weights["signal_weights"]
-            delta = 0.05 if (connected and talk_sec >= 240) else (-0.015 if not connected else 0.01)
-            if feat.get("demo_booked_hard", 0) > 0:
-                sw["demo_booked"] = round(max(0.4, min(2.5, sw["demo_booked"] + delta)), 4)
-            if feat.get("jee_neet_url_count", 0) > 0:
-                sw["jee_neet_url"] = round(max(0.4, min(2.5, sw["jee_neet_url"] + delta)), 4)
-            if feat.get("abandoned_checkout_count", 0) > 0:
-                sw["checkout"] = round(max(0.3, min(2.0, sw["checkout"] + delta)), 4)
-            if feat.get("is_website_source", 0) > 0:
-                sw["website"] = round(max(0.1, min(1.2, sw["website"] + delta)), 4)
+
+            # Continuous reward: 4m+ talk (1.0), 1-4m talk (0.60), brief pickup (0.25), DNP (0.0)
+            if connected and talk_sec >= 240:
+                y = 1.0
+            elif connected and talk_sec >= 60:
+                y = 0.60
+            elif connected:
+                y = 0.25
+            else:
+                y = 0.0
+
+            p_pred = float(lead_item.get("p_talk_4m", 0.35))
+            lr = 0.08
+            delta = lr * (y - p_pred)
+
+            signal_checks = [
+                ("demo_booked", feat.get("demo_booked_hard", 0) > 0, 0.4, 2.5),
+                ("demo_requested", feat.get("demo_requested_soft", 0) > 0, 0.2, 2.0),
+                ("jee_neet_url", feat.get("jee_neet_url_count", 0) > 0, 0.5, 2.5),
+                ("pricing_page", feat.get("pricing_page_count", 0) > 0, 0.3, 2.2),
+                ("checkout", feat.get("abandoned_checkout_count", 0) > 0, 0.3, 2.2),
+                ("product_page", feat.get("product_landing_count", 0) > 0, 0.15, 1.5),
+                ("paid_intent", feat.get("paid_intent_count", 0) > 0, 0.15, 1.5),
+                ("engagement_pod", feat.get("engagement_pod_count", 0) > 0, 0.15, 1.5),
+                ("inbound", feat.get("inbound_answered_calls", 0) >= 1, 0.2, 1.8),
+                ("warmup", 1 <= feat.get("answered_calls", 0) <= 3, 0.15, 1.5),
+                ("website", feat.get("is_website_source", 0) > 0, 0.1, 1.2),
+                ("board_cbse", feat.get("board_rank", 0) == 2, 0.35, 1.5),
+                ("grade_11", feat.get("grade_rank", 0) == 3, 0.50, 1.6),
+                ("grade_13", feat.get("grade_rank", 0) == 2, 0.30, 1.3),
+                ("grade_12", feat.get("grade_rank", 0) == 1, 0.10, 1.0),
+            ]
+            for key, active, lo, hi in signal_checks:
+                if active and key in sw:
+                    sw[key] = round(max(lo, min(hi, float(sw[key]) + delta)), 4)
+
+            # Enforce domain invariants: Grade 11 > Grade 13 > Grade 12
+            sw["grade_13"] = round(max(sw["grade_13"], sw["grade_12"] + 0.15), 4)
+            sw["grade_11"] = round(max(sw["grade_11"], sw["grade_13"] + 0.15), 4)
 
         self._save_weights()
+
+    async def fetch_latest_call_duration_sec(self, prospect_id: str, max_age_sec: int = 900) -> int:
+        """
+        Fetch the most recent Outbound Phone Call Activity from LSQ for accurate
+        MCUBE-recorded talktime (returns 0 if not yet synced or unavailable).
+        """
+        if not self.client or not prospect_id:
+            return 0
+        try:
+            acts = await self.client.fetch_lead_activities(prospect_id, max_items=10)
+        except Exception:
+            return 0
+        now_utc = datetime.now(timezone.utc)
+        for act in acts:
+            ev = str(act.get("EventName") or act.get("ActivityName") or "").lower()
+            if "outbound" not in ev and "call" not in ev:
+                continue
+            dt = _parse_dt(act.get("CreatedOn") or act.get("ActivityDate"))
+            if dt and (now_utc - dt).total_seconds() > max_age_sec:
+                continue
+            dur = _extract_call_duration(act)
+            if dur <= 0:
+                af = act.get("ActivityFields") or {}
+                try:
+                    dur = max(0, int(float(af.get("mx_Custom_3") or 0)))
+                except Exception:
+                    dur = 0
+            if dur > 0:
+                return dur
+        return 0
 
     async def resolve_relevant_opportunity(
         self, prospect_id: str, extra_excludes: Optional[List[str]] = None
