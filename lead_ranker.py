@@ -32,7 +32,21 @@ DAILY_STATS_PATH = os.path.join(get_vault_dir(), "daily_stats.json")
 ACTIVITY_CACHE_PATH = os.path.join(get_vault_dir(), "activity_cache.json")
 RECENT_CALLS_PATH = os.path.join(get_vault_dir(), "recent_calls.json")
 PHONE_COOLDOWN_SECONDS = 7200  # 2-hour cooldown per 10-digit phone number
-FEATURE_SCHEMA_VERSION = 3
+FEATURE_SCHEMA_VERSION = 4
+
+CALL_DISP_EXCLUDE_KEYWORDS = (
+    "invalid lead",
+    "wrong_invalid",
+    "greater than 13th",
+    "course not available",
+    "teacher enquiry",
+    "registered by mistake",
+    "no student",
+    "not interested",
+    "language barrier",
+    "language barier",
+    "lang barrier",
+)
 
 HARD_EXCLUDE_KEYWORDS = [
     "open - demo done",
@@ -531,6 +545,7 @@ class LeadRanker:
         inbound_answered_calls = 0
         calls_over_4min = 0
         unanswered_streak = 0
+        call_disp_excluded = 0
         last_high_intent_dt: Optional[datetime] = None
         last_dial_dt: Optional[datetime] = None
 
@@ -598,6 +613,13 @@ class LeadRanker:
                 elif any(k in c_status for k in ("failure", "notanswered", "missed", "no answer", "rna", "busy", "complete")):
                     if dur == 0:
                         unanswered_streak += 1
+                af = act.get("ActivityFields") or {}
+                disp_blob = f"{af.get('mx_Custom_10') or ''} {af.get('mx_Custom_12') or ''}".strip().lower()
+                if disp_blob and "dnp" not in disp_blob and "noanswer" not in disp_blob and "wrapup timeout" not in disp_blob:
+                    if any(k in disp_blob for k in CALL_DISP_EXCLUDE_KEYWORDS):
+                        call_disp_excluded = 1
+                    elif any(k in disp_blob for k in ("schedule_callback", "callback", "demo", "interested", "follow")):
+                        call_disp_excluded = 0
 
         last_dial_hours_ago = (
             max(0.05, (now_utc - last_dial_dt).total_seconds() / 3600.0) if last_dial_dt else 999.0
@@ -664,6 +686,7 @@ class LeadRanker:
             "has_city": 1 if city.strip() else 0,
             "grade_rank": grade_rank,
             "board_rank": board_rank,
+            "call_disp_excluded": call_disp_excluded,
         }
 
     def score_features(self, feat: Dict[str, Any], effective_mode: str) -> Tuple[float, float, float, List[str]]:
@@ -893,6 +916,9 @@ class LeadRanker:
                 )
                 # Also skip if LSQ activity shows a dial within the last 2 hours
                 if feat.get("last_dial_hours_ago", 999.0) < 2.0:
+                    continue
+                # Skip leads whose call logs already show Invalid Lead / Not Interested / Language Barrier
+                if feat.get("call_disp_excluded", 0):
                     continue
 
                 score, p_pick, p_talk, reasons = self.score_features(feat, eff_mode)
