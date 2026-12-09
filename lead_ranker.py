@@ -32,7 +32,7 @@ DAILY_STATS_PATH = os.path.join(get_vault_dir(), "daily_stats.json")
 ACTIVITY_CACHE_PATH = os.path.join(get_vault_dir(), "activity_cache.json")
 RECENT_CALLS_PATH = os.path.join(get_vault_dir(), "recent_calls.json")
 PHONE_COOLDOWN_SECONDS = 7200  # 2-hour cooldown per 10-digit phone number
-FEATURE_SCHEMA_VERSION = 4
+FEATURE_SCHEMA_VERSION = 5
 
 CALL_DISP_EXCLUDE_KEYWORDS = (
     "invalid lead",
@@ -257,7 +257,7 @@ class DailyShiftStats:
             automatically pivot to DIALS_250 catch-up mode!
         """
         self._roll_day_if_needed()
-        if configured_mode in ("TALK_4M", "DIALS_250"):
+        if configured_mode in ("TALK_4M", "DIALS_250", "FRESH_ASSIGNED"):
             return configured_mode
 
         elapsed_sec = max(0.0, datetime.now(timezone.utc).timestamp() - self.shift_start_ts)
@@ -546,6 +546,7 @@ class LeadRanker:
         calls_over_4min = 0
         unanswered_streak = 0
         call_disp_excluded = 0
+        called_by_agent = 0
         last_high_intent_dt: Optional[datetime] = None
         last_dial_dt: Optional[datetime] = None
 
@@ -599,6 +600,8 @@ class LeadRanker:
 
             if "call" in act_low:
                 total_calls += 1
+                if "debargha" in act_blob or "9635473667" in act_blob:
+                    called_by_agent = 1
                 if act_dt and (last_dial_dt is None or act_dt > last_dial_dt):
                     last_dial_dt = act_dt
                 dur = _extract_call_duration(act)
@@ -687,6 +690,7 @@ class LeadRanker:
             "grade_rank": grade_rank,
             "board_rank": board_rank,
             "call_disp_excluded": call_disp_excluded,
+            "called_by_agent": called_by_agent,
         }
 
     def score_features(self, feat: Dict[str, Any], effective_mode: str) -> Tuple[float, float, float, List[str]]:
@@ -815,6 +819,153 @@ class LeadRanker:
 
         return score, p_pick, p_talk, reasons[:3]
 
+    async def _refresh_fresh_assigned(
+        self,
+        extra_excludes: Optional[List[str]] = None,
+        log_fn=None,
+        status_fn=None,
+    ) -> int:
+        """
+        FRESH_ASSIGNED mode:
+        Find all leads currently in Opportunity Sub-Stage == 'Assigned' with
+        0 call activities by Debargha Datta (not yet called by you).
+        """
+        if log_fn:
+            log_fn("LeadRanker: Scanning for Fresh Untouched Assigned leads...", "INFO")
+        if status_fn:
+            status_fn("✨ SCANNING UNTOUCHED ASSIGNED...")
+
+        raw_leads = await self.client.fetch_leads(lookback_days=60, page_size=100, max_pages=6)
+        eligible: List[Dict[str, Any]] = []
+        for ld in raw_leads:
+            pid = str(ld.get("ProspectID") or "").strip()
+            phone = str(ld.get("Phone") or "").strip()
+            if not pid or not phone:
+                continue
+            if self.is_hard_excluded(ld, extra_excludes):
+                continue
+            if self.is_phone_in_cooldown(phone) > 0:
+                continue
+            eligible.append(ld)
+
+        # Prioritize leads whose max activity or recency suggests Assigned / uncalled first
+        def _fresh_hint(ld_item: Dict[str, Any]) -> Tuple[int, str]:
+            max_act = str(ld_item.get("ProspectActivityName_Max") or "").lower()
+            hint = 1 if any(k in max_act for k in ("assignment", "opportunity", "landing", "paid")) else 0
+            return (hint, str(ld_item.get("LeadLastModifiedOn") or ""))
+
+        eligible.sort(key=_fresh_hint, reverse=True)
+
+        to_fetch: List[Dict[str, Any]] = []
+        for ld in eligible:
+            pid = str(ld["ProspectID"])
+            mod = str(ld.get("LeadLastModifiedOn") or "")
+            cached = self.activity_cache.get(pid)
+            if (
+                not cached
+                or cached.get("mod") != mod
+                or cached.get("v") != FEATURE_SCHEMA_VERSION
+                or "opp_sub" not in cached
+            ):
+                to_fetch.append(ld)
+            if len(to_fetch) >= 60:
+                break
+
+        if to_fetch:
+            done_cnt = 0
+            total_cnt = len(to_fetch)
+
+            async def _fetch_opp_and_acts(ld_item: Dict[str, Any]):
+                nonlocal done_cnt
+                pid = str(ld_item["ProspectID"])
+                mod = str(ld_item.get("LeadLastModifiedOn") or "")
+                opp_sub = ""
+                try:
+                    opps = await self.client.fetch_lead_opportunities(pid)
+                    if opps:
+                        opp_sub = str(opps[0].get("mx_Custom_2") or opps[0].get("mx_Custom_4") or "").strip()
+                except Exception:
+                    pass
+                try:
+                    acts = await self.client.fetch_lead_activities(pid, max_items=25)
+                    feat = self.extract_features(ld_item, acts)
+                except Exception:
+                    feat = self.extract_features(ld_item, [])
+                self.activity_cache[pid] = {
+                    "mod": mod,
+                    "v": FEATURE_SCHEMA_VERSION,
+                    "opp_sub": opp_sub,
+                    "feat": feat,
+                }
+                done_cnt += 1
+                if status_fn and (done_cnt % 10 == 0 or done_cnt == total_cnt):
+                    status_fn(f"✨ CHECKING ASSIGNED ({done_cnt}/{total_cnt})...")
+
+            await asyncio.gather(*(_fetch_opp_and_acts(x) for x in to_fetch))
+            self._save_activity_cache()
+
+        scored: List[Dict[str, Any]] = []
+        seen_phones: set[str] = set()
+        for ld in eligible:
+            pid = str(ld["ProspectID"])
+            phone = str(ld.get("Phone") or "").strip()
+            norm_phone = self.normalize_phone(phone)
+            if self.is_phone_in_cooldown(phone) > 0:
+                continue
+            cached = self.activity_cache.get(pid)
+            if not cached or cached.get("v") != FEATURE_SCHEMA_VERSION:
+                continue
+            opp_sub = str(cached.get("opp_sub") or "").strip()
+            if opp_sub.lower() != "assigned":
+                continue
+            feat = cached.get("feat") or {}
+            if feat.get("called_by_agent", 0) > 0:
+                continue
+            if feat.get("call_disp_excluded", 0) > 0:
+                continue
+            if feat.get("last_dial_hours_ago", 999.0) < 2.0:
+                continue
+            if norm_phone and norm_phone in seen_phones:
+                continue
+            if norm_phone:
+                seen_phones.add(norm_phone)
+
+            score, p_pick, p_talk, reasons = self.score_features(feat, "TALK_4M")
+            name = str(ld.get("FirstName") or ld.get("mx_First_Name_Custom") or "Lead").strip()
+            scored.append(
+                {
+                    "prospect_id": pid,
+                    "name": name,
+                    "phone": phone,
+                    "norm_phone": norm_phone,
+                    "stage": opp_sub,
+                    "sub_stage": opp_sub,
+                    "super_sub_stage": str(ld.get("mx_Custom_12") or "").strip(),
+                    "score": score,
+                    "p_pickup": p_pick,
+                    "p_talk_4m": p_talk,
+                    "reasons": ["Untouched Assigned"] + reasons[:2],
+                    "feat": feat,
+                }
+            )
+
+        scored.sort(key=lambda x: x["score"], reverse=True)
+        self.top_queue = scored
+        self.overflow_queue = []
+        self.dialed_in_cycle.clear()
+        self.last_refresh_ts = datetime.now(timezone.utc).timestamp()
+        self._save_cached_queue()
+
+        if scored:
+            if log_fn:
+                log_fn(f"LeadRanker: Found {len(scored)} Fresh Untouched Assigned leads!", "OK")
+        else:
+            if log_fn:
+                log_fn("LeadRanker: No untouched Assigned leads found.", "WARN")
+            if status_fn:
+                status_fn("✨ NO UNTOUCHED ASSIGNED LEADS")
+        return len(self.top_queue)
+
     async def refresh_top_50(
         self,
         configured_mode: str = "AUTO_ADAPTIVE",
@@ -835,6 +986,9 @@ class LeadRanker:
 
         async with self._refresh_lock:
             eff_mode = self.stats.resolve_effective_mode(configured_mode)
+            if eff_mode == "FRESH_ASSIGNED":
+                return await self._refresh_fresh_assigned(extra_excludes=extra_excludes, log_fn=log_fn, status_fn=status_fn)
+
             if log_fn:
                 log_fn(f"LeadRanker: Syncing LSQ leads for Top-50 ({eff_mode})...", "INFO")
             if status_fn:

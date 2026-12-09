@@ -61,7 +61,7 @@ export async function GET(req: Request) {
     }
 
     // High-speed CDN mirror fallback from GitHub release
-    const releaseUrl = `https://github.com/debarghadatta45/mcube-autodialer/releases/download/v4.1.2/${filename}`;
+    const releaseUrl = `https://github.com/debarghadatta45/mcube-autodialer/releases/download/v4.1.3/${filename}`;
     return NextResponse.redirect(releaseUrl, { status: 302 });
   } catch (err: any) {
     console.error("Download route error:", err);

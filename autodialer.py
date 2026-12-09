@@ -635,10 +635,12 @@ class MiniController:
             return "🗣️ Mode: Max 4m+ Talktime"
         if mode == "DIALS_250":
             return "🚀 Mode: 250+ Dials Velocity"
+        if mode == "FRESH_ASSIGNED":
+            return "✨ Mode: Fresh Untouched Assigned"
         return "🤖 Mode: Auto-Adaptive (4m+ / 250)"
 
     def _cycle_strategy_mode(self):
-        order = ["AUTO_ADAPTIVE", "TALK_4M", "DIALS_250"]
+        order = ["AUTO_ADAPTIVE", "TALK_4M", "DIALS_250", "FRESH_ASSIGNED"]
         idx = order.index(self.strategy_mode) if self.strategy_mode in order else 0
         self.strategy_mode = order[(idx + 1) % len(order)]
         if self._mode_btn:
@@ -690,6 +692,8 @@ class AutoDialer:
     def _handle_mode_change(self, new_mode: str):
         self.creds.strategy_mode = new_mode
         save_credentials(self.creds)
+        if self.ctrl:
+            self.ctrl.refresh_ranks_requested = True
         log(f"Strategy mode switched to: {new_mode}", "INFO")
 
     def _handle_keys_click(self):
@@ -2110,6 +2114,20 @@ class AutoDialer:
                             "key": ranked_lead["prospect_id"],
                         }
                     else:
+                        if self.creds.strategy_mode == "FRESH_ASSIGNED":
+                            self.ctrl.status("✨ NO UNTOUCHED ASSIGNED LEADS")
+                            log("No untouched Assigned leads found. Waiting 15s (click Refresh or switch Mode)...", "WARN")
+                            for _ in range(15):
+                                if (
+                                    self.ctrl.stopped
+                                    or self.ctrl.paused
+                                    or self.ctrl.refresh_ranks_requested
+                                    or self.creds.strategy_mode != "FRESH_ASSIGNED"
+                                ):
+                                    break
+                                await asyncio.sleep(1)
+                            continue
+
                         # Grid-mode fallback (when API keys skipped or API queue exhausted)
                         self.ctrl.status(f"🔍 SCANNING PAGE {current_grid_page}...")
                         await self.ensure_on_grid()
