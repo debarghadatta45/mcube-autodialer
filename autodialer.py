@@ -1708,11 +1708,16 @@ class AutoDialer:
             if await sel.count() == 0:
                 return False
             cur_txt = ((await sel.inner_text()) or "").strip().lower()
-            if option_text.lower() in cur_txt:
+            target_low = option_text.strip().lower()
+            if cur_txt == target_low:
                 return True
             await sel.click(timeout=3000)
             await asyncio.sleep(0.3)
-            opt = page.locator("mat-option, .mat-option").filter(has_text=option_text).first
+            all_opts = page.locator("mat-option, .mat-option")
+            exact_pat = re.compile(rf"^\s*{re.escape(option_text.strip())}\s*$", re.I)
+            opt = all_opts.filter(has_text=exact_pat).first
+            if await opt.count() == 0:
+                opt = all_opts.filter(has_text=option_text).first
             if await opt.count() == 0:
                 await page.keyboard.press("Escape")
                 return False
@@ -1764,8 +1769,8 @@ class AutoDialer:
         except Exception:
             return {}
 
-    async def prefill_mcube_disposition(self, page: Page, l1_text: str, l2_text: str = "", l3_text: str = "") -> bool:
-        """Pre-fill MCUBE Disposition Form (without clicking Submit) for 1-click agent submit."""
+    async def prefill_mcube_disposition(self, page: Page, l1_text: str, l2_text: str = "", l3_text: str = "", l4_text: str = "") -> bool:
+        """Pre-fill MCUBE Disposition Form (all 4 cascading levels) for auto-submit or 1-click submit."""
         try:
             await asyncio.sleep(0.3)
             if not await self._select_mcube_mat_option(page, "disposition", "online"):
@@ -1776,6 +1781,8 @@ class AutoDialer:
                 await self._select_mcube_mat_option(page, "l2", l2_text)
             if l3_text and await page.locator("#l3").count() > 0:
                 await self._select_mcube_mat_option(page, "l3", l3_text)
+            if l4_text and await page.locator("#l4").count() > 0:
+                await self._select_mcube_mat_option(page, "l4", l4_text)
             return True
         except Exception:
             return False
@@ -2013,6 +2020,8 @@ class AutoDialer:
                                     )
                                     l1_pred = str(ai_res.get("l1") or "").strip()
                                     l2_pred = str(ai_res.get("l2") or "").strip()
+                                    l3_pred = str(ai_res.get("l3") or "Online School Pitched?").strip()
+                                    l4_pred = str(ai_res.get("l4") or "No").strip()
                                     conf = float(ai_res.get("confidence") or 0.0)
                                     tr_snip = str(ai_res.get("transcript") or "").strip()
                                     if "voice_score" in ai_res:
@@ -2022,23 +2031,23 @@ class AutoDialer:
                                         self._last_ai_disp = l1_pred
                                         if tr_snip:
                                             self._last_ai_note = f"[AutoDialer Call Summary ({int(call_dur_now)}s) | Voice={int(max(0.0, self._last_voice_score)*100)}% | {l1_pred} ({int(conf*100)}%)]: {tr_snip[:420]}"
-                                        chosen_l1, chosen_l2 = l1_pred, l2_pred
+                                        chosen_l1, chosen_l2, chosen_l3, chosen_l4 = l1_pred, l2_pred, l3_pred, l4_pred
                                         src_tag = f"AI {int(conf*100)}%"
                                         can_auto_submit = conf >= 0.75
                                     else:
-                                        chosen_l1, chosen_l2 = "Lead Connected", ""
+                                        chosen_l1, chosen_l2, chosen_l3, chosen_l4 = "WFC", "Warm Followup", "Online School Pitched?", "No"
                                         src_tag = "Default"
                                         can_auto_submit = False
-                                    if await self.prefill_mcube_disposition(p, chosen_l1, chosen_l2):
+                                    if await self.prefill_mcube_disposition(p, chosen_l1, chosen_l2, chosen_l3, chosen_l4):
                                         sub_btn = p.locator(".cdk-overlay-pane button[type='submit'], .dialerclass button[type='submit']").first
                                         if can_auto_submit and await sub_btn.count() > 0 and await sub_btn.is_enabled():
                                             await sub_btn.click(timeout=3000)
                                             await asyncio.sleep(0.5)
-                                            log(f"🤖 Auto-submitted ({src_tag}): online → {chosen_l1}", "OK")
+                                            log(f"🤖 Auto-submitted ({src_tag}): online → {chosen_l1} → {chosen_l2}", "OK")
                                             self.ctrl.status(f"🤖 Auto-Submitted: {chosen_l1}")
                                             disposition_saved.set()
                                             break
-                                        log(f"⚡ Pre-filled ({src_tag}): online → {chosen_l1} (1-click Submit ready)", "OK")
+                                        log(f"⚡ Pre-filled ({src_tag}): online → {chosen_l1} → {chosen_l2} (1-click Submit ready)", "OK")
                                         self.ctrl.status(f"⚡ Pre-filled: {chosen_l1} (1-Click Submit)")
                         elif saw_mcube_disp_open and not disp_open:
                             log("MCUBE Disposition Form submitted/closed — AUTO-RESUMING!", "OK")

@@ -24,16 +24,26 @@ import numpy as np
 PORT = 9225
 WHISPER_MODEL_SIZE = os.environ.get("MCUBE_WHISPER_MODEL", "base")
 
-# Rule + keyword classifier mapped to exact MCUBE #l1 / #l2 options
-CLASSIFIER_RULES: List[Tuple[str, str, float, List[str]]] = [
+# Exact 4-level MCUBE Disposition rules: (l1, default_l2, base_conf, patterns, sub_l2_overrides)
+CLASSIFIER_RULES: List[Tuple[str, str, float, List[str], List[Tuple[str, str]]]] = [
     (
         "Language Barrier",
-        "",
+        "Others",
         0.90,
         [
             r"\btamil\b", r"\btelugu\b", r"\btelegu\b", r"\bkannada\b", r"\bmalayalam\b",
-            r"\bmarathi\b", r"\bbengali\b", r"\bdon'?t understand\b", r"\bno hindi\b",
-            r"\bno english\b", r"\blanguage\b",
+            r"\bmarathi\b", r"\bbengali\b", r"\bgujarati\b", r"\bdon'?t understand\b",
+            r"\bno hindi\b", r"\bno english\b", r"\blanguage\b",
+        ],
+        [
+            (r"\btamil\b", "Tamil"),
+            (r"\btelugu\b|\btelegu\b", "Telugu"),
+            (r"\bkannada\b", "Kannada"),
+            (r"\bmalayalam\b", "Malayalam"),
+            (r"\bbengali\b", "Bengali"),
+            (r"\bmarathi\b", "Marathi"),
+            (r"\bgujarati\b", "Gujarati"),
+            (r"\bhindi\b", "Hindi"),
         ],
     ),
     (
@@ -43,45 +53,65 @@ CLASSIFIER_RULES: List[Tuple[str, str, float, List[str]]] = [
         [
             r"\bwrong number\b", r"\bwrong person\b", r"\binvalid\b", r"\bnot my name\b",
             r"\bdid not register\b", r"\bdidn'?t register\b", r"\bby mistake\b",
-            r"\bno student\b", r"\bteacher\b",
+            r"\bno student\b", r"\bteacher\b", r"\bcollege\b", r"\bgraduat",
+        ],
+        [
+            (r"\bcollege\b|\bgraduat|\bb\.?tech\b|\bdegree\b", "Greater Than 13th Grade"),
+            (r"\bteacher\b", "Teacher Enquiry"),
+            (r"\bno student\b", "No student"),
+            (r"\bby mistake\b|\bdidn'?t register\b|\bdid not register\b", "User registered by mistake"),
         ],
     ),
     (
         "Demo Booked",
-        "",
+        "Demo Scheduled",
         0.85,
         [
             r"\bbook(?:ed)? (?:a )?demo\b", r"\bschedule(?:d)? demo\b", r"\bsend (?:the )?link\b",
-            r"\bjoin (?:the )?(?:demo|session|class)\b", r"\btomorrow at\b", r"\bslot\b",
+            r"\bjoin (?:the )?(?:demo|session|class)\b", r"\bdemo\b.*\btomorrow\b",
+        ],
+        [
+            (r"\bconfirm", "Demo Confirmed"),
         ],
     ),
     (
         "Deferred Hot_3 months",
-        "",
+        "After Board Exams",
         0.82,
         [
             r"\bafter (?:2|3|two|three) months\b", r"\bnext year\b", r"\bnext session\b",
             r"\bafter exams?\b", r"\bafter boards?\b",
         ],
+        [],
     ),
     (
         "schedule_callback",
-        "",
+        "Callback_Followup",
         0.84,
         [
             r"\bcall (?:me )?(?:back|later|tomorrow|evening|morning)\b",
             r"\bbusy right now\b", r"\bin a class\b", r"\bin school\b",
             r"\bdriving\b", r"\bcall after\b",
         ],
+        [
+            (r"\bwarm\b", "WFC_Warm Followup"),
+        ],
     ),
     (
         "Not Interested",
-        "",
+        "Not Interested in Counselling",
         0.84,
         [
             r"\bnot interested\b", r"\bno thanks?\b", r"\bdon'?t call\b",
             r"\balready joined\b", r"\ballen\b", r"\baakash\b", r"\bphysics wallah\b",
-            r"\bpw\b", r"\bunacademy\b", r"\bfree class\b",
+            r"\bpw\b", r"\bunacademy\b", r"\bfree class\b", r"\bexpensive\b",
+        ],
+        [
+            (r"\ballen\b|\baakash\b|\boffline\b", "Engaged in Offline Tuitions"),
+            (r"\bphysics wallah\b|\bpw\b|\bunacademy\b|\bonline\b", "Engaged in Online Tuitions"),
+            (r"\bfree class\b", "Looking For Free Classes_Short Courses"),
+            (r"\bexpensive\b|\bprice\b|\bfee", "Customer feels the product is expensive"),
+            (r"\bparent\b", "Parent Not Interested"),
         ],
     ),
 ]
@@ -142,6 +172,7 @@ def classify_transcript(text: str, call_dur_sec: int = 0) -> Dict[str, Any]:
             "l1": "Non Contact",
             "l2": "Online School Pitched?",
             "l3": "No",
+            "l4": "",
             "confidence": 1.0,
             "voice_score": voice_score,
             "voice_signals": voice_signals,
@@ -156,6 +187,7 @@ def classify_transcript(text: str, call_dur_sec: int = 0) -> Dict[str, Any]:
             "l1": "",
             "l2": "",
             "l3": "",
+            "l4": "",
             "confidence": 0.0,
             "voice_score": voice_score,
             "voice_signals": voice_signals,
@@ -166,15 +198,21 @@ def classify_transcript(text: str, call_dur_sec: int = 0) -> Dict[str, Any]:
 
     best: Optional[Dict[str, Any]] = None
     best_hits = 0
-    for l1, l2, base_conf, patterns in CLASSIFIER_RULES:
+    for l1, default_l2, base_conf, patterns, sub_overrides in CLASSIFIER_RULES:
         hits = sum(1 for pat in patterns if re.search(pat, low, re.I))
         if hits > best_hits:
             best_hits = hits
+            chosen_l2 = default_l2
+            for sub_pat, sub_lbl in sub_overrides:
+                if re.search(sub_pat, low, re.I):
+                    chosen_l2 = sub_lbl
+                    break
             conf = min(0.97, base_conf + 0.04 * (hits - 1))
             best = {
                 "l1": l1,
-                "l2": l2,
-                "l3": "",
+                "l2": chosen_l2,
+                "l3": "Online School Pitched?",
+                "l4": "No",
                 "confidence": round(conf, 2),
                 "voice_score": voice_score,
                 "voice_signals": voice_signals,
@@ -187,14 +225,15 @@ def classify_transcript(text: str, call_dur_sec: int = 0) -> Dict[str, Any]:
         return best
 
     return {
-        "l1": "Lead Connected",
-        "l2": "",
-        "l3": "",
+        "l1": "WFC",
+        "l2": "Warm Followup",
+        "l3": "Online School Pitched?",
+        "l4": "No",
         "confidence": 0.55 if word_count < 15 else 0.76,
         "voice_score": voice_score,
         "voice_signals": voice_signals,
         "word_count": word_count,
-        "reason": "Conversation detected without terminal/callback keywords",
+        "reason": "Active conversation detected (Warm Followup)",
         "transcript": text.strip()[:400],
     }
 
