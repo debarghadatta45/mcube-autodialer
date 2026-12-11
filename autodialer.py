@@ -1724,6 +1724,27 @@ class AutoDialer:
                 pass
             return False
 
+    def _ensure_audio_sidecar(self) -> None:
+        """Auto-start offline Whisper audio sidecar on 127.0.0.1:9225 if installed locally."""
+        if is_port_open("127.0.0.1", 9225):
+            return
+        candidates = [
+            os.path.dirname(os.path.abspath(__file__)),
+            os.getcwd(),
+            r"c:\Users\dadeb\OneDrive\Desktop\MCUBE AUTODIAL",
+        ]
+        for base in candidates:
+            py_exe = os.path.join(base, ".venv", "Scripts", "python.exe")
+            script = os.path.join(base, "audio_classifier.py")
+            if os.path.exists(py_exe) and os.path.exists(script):
+                try:
+                    flags = getattr(subprocess, "CREATE_NO_WINDOW", 0)
+                    subprocess.Popen([py_exe, script], cwd=base, creationflags=flags)
+                    log("🤖 Started offline Whisper voice classifier sidecar (127.0.0.1:9225).", "OK")
+                except Exception as e:
+                    log(f"Audio sidecar launch note: {e}", "WARN")
+                return
+
     async def _audio_sidecar_post(self, endpoint: str, payload: Optional[dict] = None, timeout_s: float = 2.0) -> dict:
         """Talk to optional offline Whisper sidecar on 127.0.0.1:9225 (zero cloud PII)."""
         import urllib.request
@@ -1970,16 +1991,16 @@ class AutoDialer:
                                 call_ended_streak += 1
 
                             call_dur_now = time.time() - (self._call_answer_ts or time.time())
-                            # After call end is confirmed (2 polls), pre-fill full disposition for 1-click Submit
+                            # After call end is confirmed (2 polls), auto-submit <15s or >=15s voice-classified disposition
                             if call_ended_streak >= 2 and not auto_disp_attempted:
                                 auto_disp_attempted = True
-                                log(f"📞 Call ended after {int(call_dur_now)}s — auto pre-filling Disposition Form...", "INFO")
+                                log(f"📞 Call ended after {int(call_dur_now)}s — processing auto-disposition...", "INFO")
                                 if self._allow_short_auto_disp and call_dur_now < 15.0:
                                     asyncio.create_task(self._audio_sidecar_post("/cancel", timeout_s=1.0))
-                                    if await self.prefill_mcube_disposition(p, "Non Contact", "Online School Pitched?", "No"):
+                                    if await self.auto_submit_non_contact_disposition(p):
                                         self._last_ai_disp = "Non Contact"
-                                        log("⚡ Pre-filled: online → Non Contact → Online School Pitched? → No (1-click Submit ready)", "OK")
-                                        self.ctrl.status("⚡ Pre-filled: Non Contact (1-Click Submit)")
+                                        disposition_saved.set()
+                                        break
                                 else:
                                     ai_res = await self._audio_sidecar_post(
                                         "/stop_and_classify",
@@ -1996,10 +2017,20 @@ class AutoDialer:
                                             self._last_ai_note = f"[AutoDialer Call Summary ({int(call_dur_now)}s) | {l1_pred} ({int(conf*100)}%)]: {tr_snip[:450]}"
                                         chosen_l1, chosen_l2 = l1_pred, l2_pred
                                         src_tag = f"AI {int(conf*100)}%"
+                                        can_auto_submit = conf >= 0.75
                                     else:
                                         chosen_l1, chosen_l2 = "Lead Connected", ""
                                         src_tag = "Default"
+                                        can_auto_submit = False
                                     if await self.prefill_mcube_disposition(p, chosen_l1, chosen_l2):
+                                        sub_btn = p.locator(".cdk-overlay-pane button[type='submit'], .dialerclass button[type='submit']").first
+                                        if can_auto_submit and await sub_btn.count() > 0 and await sub_btn.is_enabled():
+                                            await sub_btn.click(timeout=3000)
+                                            await asyncio.sleep(0.5)
+                                            log(f"🤖 Auto-submitted ({src_tag}): online → {chosen_l1}", "OK")
+                                            self.ctrl.status(f"🤖 Auto-Submitted: {chosen_l1}")
+                                            disposition_saved.set()
+                                            break
                                         log(f"⚡ Pre-filled ({src_tag}): online → {chosen_l1} (1-click Submit ready)", "OK")
                                         self.ctrl.status(f"⚡ Pre-filled: {chosen_l1} (1-Click Submit)")
                         elif saw_mcube_disp_open and not disp_open:
@@ -2224,6 +2255,7 @@ class AutoDialer:
 
     async def run(self):
         loop = asyncio.get_event_loop()
+        self._ensure_audio_sidecar()
 
         # First-launch LeadSquared API Key Prompt (for LeadRanker Top-50)
         if not self.creds.is_configured():
@@ -2494,7 +2526,6 @@ class AutoDialer:
                         self.dnp += 1
                         self.ctrl.stats(self.dialed, self.connected, self.dnp)
                         self.ctrl.status(f"❌ {result}")
-                        await self.handle_dnp_disposition_form()
                         self.ranker.record_call_outcome(ranked_lead, connected=False, talk_sec=0)
                         await asyncio.sleep(DELAY_AFTER_DNP)
                         if not ranked_lead:
