@@ -1755,6 +1755,73 @@ class AutoDialer:
         except Exception:
             return False
 
+    async def _is_call_still_active(self, portal_page: Page) -> bool:
+        """
+        Return True if the call is still active on either MCUBE Softphone or Portal,
+        or if call-end has NOT been explicitly confirmed yet (fail-safe: never
+        submit disposition before the call actually ends).
+        """
+        softphone_active = False
+        try:
+            if self.mcube and not self.mcube.is_closed():
+                sp = await self.mcube.evaluate("""() => {
+                    try {
+                        if (typeof userAgent !== 'undefined' && userAgent && userAgent.sessions) {
+                            const keys = Object.keys(userAgent.sessions);
+                            if (keys.length > 0) return { active: true };
+                        }
+                        const body = (document.body ? document.body.innerText : '').toLowerCase();
+                        if (/\\b0\\d:\\d{2}\\b/.test(body) && !body.includes('terminated') && !body.includes('ended')) {
+                            return { active: true };
+                        }
+                    } catch(e) {}
+                    return { active: false };
+                }""")
+                softphone_active = bool(sp and sp.get("active"))
+        except Exception:
+            pass
+
+        if softphone_active:
+            return True
+
+        try:
+            portal = await portal_page.evaluate("""() => {
+                const notif = document.querySelector('.call-notification');
+                const notifTxt = notif ? (notif.innerText || '').toUpperCase() : '';
+                const ov = document.querySelector('.cdk-overlay-pane, .dialerclass');
+                const badge = ov ? ov.querySelector('.call-sec span, .badge, .status') : null;
+                const badgeTxt = badge ? (badge.innerText || '').toUpperCase() : '';
+                const combined = `${notifTxt} ${badgeTxt}`;
+
+                const explicitlyEnded = (
+                    combined.includes('HANGUP') ||
+                    combined.includes('DISCONNECTED') ||
+                    combined.includes('ENDED') ||
+                    combined.includes('DNP') ||
+                    combined.includes('BUSY') ||
+                    combined.includes('NO ANSWER') ||
+                    combined.includes('FAILED') ||
+                    combined.includes('CANCEL')
+                );
+                const explicitlyActive = (
+                    combined.includes('ON CALL') ||
+                    combined.includes('CALLING') ||
+                    combined.includes('RINGING') ||
+                    combined.includes('CONNECTED')
+                );
+                // Also check if Hangup/End Call button is still visible on portal
+                const hangBtn = ov ? ov.querySelector('button[title*="Hangup" i], button[title*="End" i], .hangup-btn') : null;
+                return { explicitlyEnded, explicitlyActive, hasHangBtn: !!(hangBtn && hangBtn.offsetParent !== null) };
+            }""")
+            if portal.get("explicitlyActive") or portal.get("hasHangBtn"):
+                return True
+            if portal.get("explicitlyEnded"):
+                return False
+            # If neither explicitly active nor explicitly ended, treat as still active (fail-safe)
+            return True
+        except Exception:
+            return True
+
     async def auto_submit_non_contact_disposition(self, page: Page) -> bool:
         """
         Auto-fill & submit MCUBE Disposition Form for <15s calls:
@@ -1842,6 +1909,7 @@ class AutoDialer:
 
         saw_mcube_disp_open = False
         auto_disp_attempted = False
+        call_ended_streak = 0
         try:
             # Stay paused until:
             # 1) LeadSquared disposition POST is caught, OR
@@ -1857,47 +1925,45 @@ class AutoDialer:
                     if p.is_closed() or "vedantu.mcube.com" not in p.url.lower():
                         continue
                     try:
-                        disp_state = await p.evaluate("""() => {
+                        disp_open = await p.evaluate("""() => {
                             const ov = document.querySelector('.cdk-overlay-pane, .dialerclass');
-                            const open = !!(ov && ov.offsetParent !== null && (ov.innerText || '').toUpperCase().includes('DISPOSITION'));
-                            const notif = document.querySelector('.call-notification');
-                            const onCall = !!(notif && (notif.innerText || '').toUpperCase().includes('ON CALL'));
-                            return { open, onCall };
+                            return !!(ov && ov.offsetParent !== null && (ov.innerText || '').toUpperCase().includes('DISPOSITION'));
                         }""")
-                        disp_open = disp_state.get("open", False)
-                        still_on_call = disp_state.get("onCall", False)
                         if disp_open:
                             saw_mcube_disp_open = True
+                            still_on_call = await self._is_call_still_active(p)
+                            if still_on_call:
+                                call_ended_streak = 0
+                            else:
+                                call_ended_streak += 1
+
                             call_dur_now = time.time() - (self._call_answer_ts or time.time())
-                            if (
-                                not auto_disp_attempted
-                                and not still_on_call
-                                and self._allow_short_auto_disp
-                                and call_dur_now < 15.0
-                            ):
-                                auto_disp_attempted = True
-                                asyncio.create_task(self._audio_sidecar_post("/cancel", timeout_s=1.0))
-                                if await self.auto_submit_non_contact_disposition(p):
-                                    self._last_ai_disp = "Non Contact"
-                                    disposition_saved.set()
-                                    break
-                            elif not auto_disp_attempted and not still_on_call and call_dur_now >= 15.0:
-                                auto_disp_attempted = True
-                                ai_res = await self._audio_sidecar_post(
-                                    "/stop_and_classify",
-                                    {"call_dur_sec": int(call_dur_now)},
-                                    timeout_s=12.0,
-                                )
-                                l1_pred = str(ai_res.get("l1") or "").strip()
-                                conf = float(ai_res.get("confidence") or 0.0)
-                                tr_snip = str(ai_res.get("transcript") or "").strip()
-                                if l1_pred and conf >= 0.70:
-                                    self._last_ai_disp = l1_pred
-                                    if tr_snip:
-                                        self._last_ai_note = f"[AutoDialer Call Summary ({int(call_dur_now)}s) | {l1_pred} ({int(conf*100)}%)]: {tr_snip[:450]}"
-                                    if await self.prefill_mcube_disposition(p, l1_pred, str(ai_res.get("l2") or "")):
-                                        log(f"🤖 Offline Audio AI pre-filled: {l1_pred} ({int(conf*100)}%) — please confirm & Submit", "OK")
-                                        self.ctrl.status(f"🤖 Suggested: {l1_pred} (Confirm)")
+                            # ONLY trigger auto-submit or Whisper classify after 2 consecutive confirmed call-ended polls
+                            if call_ended_streak >= 2 and not auto_disp_attempted:
+                                if self._allow_short_auto_disp and call_dur_now < 15.0:
+                                    auto_disp_attempted = True
+                                    asyncio.create_task(self._audio_sidecar_post("/cancel", timeout_s=1.0))
+                                    if await self.auto_submit_non_contact_disposition(p):
+                                        self._last_ai_disp = "Non Contact"
+                                        disposition_saved.set()
+                                        break
+                                elif call_dur_now >= 15.0:
+                                    auto_disp_attempted = True
+                                    ai_res = await self._audio_sidecar_post(
+                                        "/stop_and_classify",
+                                        {"call_dur_sec": int(call_dur_now)},
+                                        timeout_s=12.0,
+                                    )
+                                    l1_pred = str(ai_res.get("l1") or "").strip()
+                                    conf = float(ai_res.get("confidence") or 0.0)
+                                    tr_snip = str(ai_res.get("transcript") or "").strip()
+                                    if l1_pred and conf >= 0.70:
+                                        self._last_ai_disp = l1_pred
+                                        if tr_snip:
+                                            self._last_ai_note = f"[AutoDialer Call Summary ({int(call_dur_now)}s) | {l1_pred} ({int(conf*100)}%)]: {tr_snip[:450]}"
+                                        if await self.prefill_mcube_disposition(p, l1_pred, str(ai_res.get("l2") or "")):
+                                            log(f"🤖 Offline Audio AI pre-filled: {l1_pred} ({int(conf*100)}%) — please confirm & Submit", "OK")
+                                            self.ctrl.status(f"🤖 Suggested: {l1_pred} (Confirm)")
                         elif saw_mcube_disp_open and not disp_open:
                             log("MCUBE Disposition Form submitted/closed — AUTO-RESUMING!", "OK")
                             disposition_saved.set()
