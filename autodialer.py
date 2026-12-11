@@ -1767,12 +1767,14 @@ class AutoDialer:
                 sp = await self.mcube.evaluate("""() => {
                     try {
                         if (typeof userAgent !== 'undefined' && userAgent && userAgent.sessions) {
-                            const keys = Object.keys(userAgent.sessions);
-                            if (keys.length > 0) return { active: true };
-                        }
-                        const body = (document.body ? document.body.innerText : '').toLowerCase();
-                        if (/\\b0\\d:\\d{2}\\b/.test(body) && !body.includes('terminated') && !body.includes('ended')) {
-                            return { active: true };
+                            for (let id in userAgent.sessions) {
+                                let s = userAgent.sessions[id];
+                                if (!s) continue;
+                                let st = String(s.state || '').toLowerCase();
+                                if (st && st !== 'terminated') {
+                                    return { active: true, state: st };
+                                }
+                            }
                         }
                     } catch(e) {}
                     return { active: false };
@@ -1939,6 +1941,7 @@ class AutoDialer:
                             call_dur_now = time.time() - (self._call_answer_ts or time.time())
                             # ONLY trigger auto-submit or Whisper classify after 2 consecutive confirmed call-ended polls
                             if call_ended_streak >= 2 and not auto_disp_attempted:
+                                log(f"📞 Call ended after {int(call_dur_now)}s — checking auto-disposition...", "INFO")
                                 if self._allow_short_auto_disp and call_dur_now < 15.0:
                                     auto_disp_attempted = True
                                     asyncio.create_task(self._audio_sidecar_post("/cancel", timeout_s=1.0))
