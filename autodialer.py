@@ -685,6 +685,8 @@ class AutoDialer:
         self.current_phone = ""
         self._call_answer_ts = 0.0
         self._allow_short_auto_disp = False
+        self._last_ai_disp = ""
+        self._last_ai_note = ""
         self.creds: LSQCredentials = load_credentials()
         self.lsq_client: Optional[LeadSquaredClient] = LeadSquaredClient(self.creds) if self.creds.is_configured() else None
         self.ranker: LeadRanker = LeadRanker(self.lsq_client)
@@ -1722,6 +1724,37 @@ class AutoDialer:
                 pass
             return False
 
+    async def _audio_sidecar_post(self, endpoint: str, payload: Optional[dict] = None, timeout_s: float = 2.0) -> dict:
+        """Talk to optional offline Whisper sidecar on 127.0.0.1:9225 (zero cloud PII)."""
+        import urllib.request
+        def _do():
+            req = urllib.request.Request(
+                f"http://127.0.0.1:9225{endpoint}",
+                data=json.dumps(payload or {}).encode("utf-8"),
+                headers={"Content-Type": "application/json"},
+                method="POST",
+            )
+            with urllib.request.urlopen(req, timeout=timeout_s) as resp:
+                return json.loads(resp.read().decode("utf-8"))
+        try:
+            return await asyncio.to_thread(_do)
+        except Exception:
+            return {}
+
+    async def prefill_mcube_disposition(self, page: Page, l1_text: str, l2_text: str = "") -> bool:
+        """Pre-fill #disposition -> online and #l1 (without submitting) for >=15s agent confirmation."""
+        try:
+            await asyncio.sleep(0.35)
+            if not await self._select_mcube_mat_option(page, "disposition", "online"):
+                return False
+            if not await self._select_mcube_mat_option(page, "l1", l1_text):
+                return False
+            if l2_text and await page.locator("#l2").count() > 0:
+                await self._select_mcube_mat_option(page, "l2", l2_text)
+            return True
+        except Exception:
+            return False
+
     async def auto_submit_non_contact_disposition(self, page: Page) -> bool:
         """
         Auto-fill & submit MCUBE Disposition Form for <15s calls:
@@ -1760,6 +1793,9 @@ class AutoDialer:
         self.ctrl.status("🗣️ CALL CONNECTED — AUTO-PAUSED")
         self.ctrl.disposition_done.clear()
         self.ctrl.resume_event.clear()
+        self._last_ai_disp = ""
+        self._last_ai_note = ""
+        asyncio.create_task(self._audio_sidecar_post("/start", timeout_s=1.5))
 
         log("=" * 65, "OK")
         log("📞 CUSTOMER CONNECTED — DIALER AUTO-PAUSED", "OK")
@@ -1840,9 +1876,28 @@ class AutoDialer:
                                 and call_dur_now < 15.0
                             ):
                                 auto_disp_attempted = True
+                                asyncio.create_task(self._audio_sidecar_post("/cancel", timeout_s=1.0))
                                 if await self.auto_submit_non_contact_disposition(p):
+                                    self._last_ai_disp = "Non Contact"
                                     disposition_saved.set()
                                     break
+                            elif not auto_disp_attempted and not still_on_call and call_dur_now >= 15.0:
+                                auto_disp_attempted = True
+                                ai_res = await self._audio_sidecar_post(
+                                    "/stop_and_classify",
+                                    {"call_dur_sec": int(call_dur_now)},
+                                    timeout_s=12.0,
+                                )
+                                l1_pred = str(ai_res.get("l1") or "").strip()
+                                conf = float(ai_res.get("confidence") or 0.0)
+                                tr_snip = str(ai_res.get("transcript") or "").strip()
+                                if l1_pred and conf >= 0.70:
+                                    self._last_ai_disp = l1_pred
+                                    if tr_snip:
+                                        self._last_ai_note = f"[AutoDialer Call Summary ({int(call_dur_now)}s) | {l1_pred} ({int(conf*100)}%)]: {tr_snip[:450]}"
+                                    if await self.prefill_mcube_disposition(p, l1_pred, str(ai_res.get("l2") or "")):
+                                        log(f"🤖 Offline Audio AI pre-filled: {l1_pred} ({int(conf*100)}%) — please confirm & Submit", "OK")
+                                        self.ctrl.status(f"🤖 Suggested: {l1_pred} (Confirm)")
                         elif saw_mcube_disp_open and not disp_open:
                             log("MCUBE Disposition Form submitted/closed — AUTO-RESUMING!", "OK")
                             disposition_saved.set()
@@ -1854,6 +1909,7 @@ class AutoDialer:
                     break
                 await asyncio.sleep(0.5)
         finally:
+            asyncio.create_task(self._audio_sidecar_post("/cancel", timeout_s=1.0))
             if self.lsq:
                 try:
                     self.lsq.remove_listener("response", on_lsq_response)
@@ -2320,7 +2376,10 @@ class AutoDialer:
                         talk_sec = lsq_talk_sec if lsq_talk_sec > 0 else fallback_talk_sec
                         src_lbl = "LSQ/MCUBE" if lsq_talk_sec > 0 else "Timer"
                         log(f"⏱️ Talktime recorded: {talk_sec}s ({src_lbl})", "INFO")
-                        self.ranker.record_call_outcome(ranked_lead, connected=True, talk_sec=talk_sec)
+                        if self._last_ai_note and self.lsq_client and self.creds.is_configured() and lead.get("key"):
+                            if await self.lsq_client.create_lead_note(lead["key"], self._last_ai_note):
+                                log("📝 Saved offline call summary note to LeadSquared.", "OK")
+                        self.ranker.record_call_outcome(ranked_lead, connected=True, talk_sec=talk_sec, ai_disp=self._last_ai_disp)
                         q_len = len(self.ranker.top_queue) + len(self.ranker.overflow_queue)
                         self.ctrl.update_kpi(self.ranker.stats.dials, self.ranker.stats.talktime_sec, q_len, eff_mode)
                         if not ranked_lead:

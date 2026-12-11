@@ -1212,7 +1212,13 @@ class LeadRanker:
 
         return None
 
-    def record_call_outcome(self, lead_item: Optional[Dict[str, Any]], connected: bool, talk_sec: int = 0) -> None:
+    def record_call_outcome(
+        self,
+        lead_item: Optional[Dict[str, Any]],
+        connected: bool,
+        talk_sec: int = 0,
+        ai_disp: str = "",
+    ) -> None:
         """Update daily KPI stats and online self-learning weights after each call."""
         self.stats.record_dial(connected, talk_sec)
 
@@ -1225,9 +1231,19 @@ class LeadRanker:
             feat = lead_item["feat"]
             sw = self.weights["signal_weights"]
 
-            # Continuous reward: 4m+ talk (1.0), 1-4m talk (0.60), brief pickup (0.25), DNP (0.0)
-            if connected and talk_sec >= 240:
+            # Continuous reward: 4m+ talk / Demo Booked (1.0), 1-4m / Callback (0.60-0.70), brief (0.25), DNP/Dead (0.0)
+            ai_low = (ai_disp or "").strip().lower()
+            if "demo booked" in ai_low or (connected and talk_sec >= 240):
                 y = 1.0
+            elif "callback" in ai_low:
+                y = 0.70
+            elif any(k in ai_low for k in ("invalid", "not interested", "language barrier")):
+                y = 0.0
+                feat["call_disp_excluded"] = 1
+                pid = str(lead_item.get("prospect_id") or "")
+                if pid and pid in self.activity_cache and isinstance(self.activity_cache[pid].get("feat"), dict):
+                    self.activity_cache[pid]["feat"]["call_disp_excluded"] = 1
+                    self._save_activity_cache()
             elif connected and talk_sec >= 60:
                 y = 0.60
             elif connected:

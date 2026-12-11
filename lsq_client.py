@@ -277,3 +277,18 @@ class LeadSquaredClient:
         if isinstance(data, list):
             return data
         return []
+
+    async def create_lead_note(self, prospect_id: str, note: str) -> bool:
+        """Create a LeadSquared Note on a Lead (best-effort, returns True on success)."""
+        if not prospect_id or not note or not self.creds.is_configured():
+            return False
+        try:
+            await self._request(
+                "POST",
+                "LeadManagement.svc/CreateNote",
+                json_body={"RelatedProspectId": prospect_id, "Note": note[:2000]},
+                max_retries=1,
+            )
+            return True
+        except Exception:
+            return False
