@@ -1815,10 +1815,8 @@ class AutoDialer:
             }""")
             if portal.get("explicitlyActive") or portal.get("hasHangBtn"):
                 return True
-            if portal.get("explicitlyEnded"):
-                return False
-            # If neither explicitly active nor explicitly ended, treat as still active (fail-safe)
-            return True
+            # Neither Softphone session nor Portal active/hangup indicator is present -> call has ended
+            return False
         except Exception:
             return True
 
