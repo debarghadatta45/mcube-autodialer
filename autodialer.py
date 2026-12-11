@@ -1381,8 +1381,8 @@ class AutoDialer:
                             }
                         }
 
-                        // B. Check .call-notification widget
-                        let notif = document.querySelector('.call-notification');
+                        // B. Check visible .call-notification widget only (ignore hidden stale ones)
+                        let notif = [...document.querySelectorAll('.call-notification')].find(n => n.offsetParent !== null);
                         if (notif) {
                             let text = (notif.innerText || '').toUpperCase();
                             if (text.includes('ON CALL') || text.includes('ANSWER')) {
@@ -1786,11 +1786,12 @@ class AutoDialer:
 
         try:
             portal = await portal_page.evaluate("""() => {
-                const notif = document.querySelector('.call-notification');
-                const notifTxt = notif ? (notif.innerText || '').toUpperCase() : '';
+                const visibleNotifs = [...document.querySelectorAll('.call-notification')]
+                    .filter(n => n.offsetParent !== null);
+                const notifTxt = visibleNotifs.map(n => n.innerText || '').join(' ').toUpperCase();
                 const ov = document.querySelector('.cdk-overlay-pane, .dialerclass');
                 const badge = ov ? ov.querySelector('.call-sec span, .badge, .status') : null;
-                const badgeTxt = badge ? (badge.innerText || '').toUpperCase() : '';
+                const badgeTxt = (badge && badge.offsetParent !== null) ? (badge.innerText || '').toUpperCase() : '';
                 const combined = `${notifTxt} ${badgeTxt}`;
 
                 const explicitlyEnded = (

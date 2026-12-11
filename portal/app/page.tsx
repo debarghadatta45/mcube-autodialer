@@ -617,7 +617,7 @@ export default function Home() {
                     <ShieldCheck className="w-4 h-4 text-emerald-400" />
                     <strong>Code Security:</strong> Pre-compiled binary release. No Python source code exposed.
                   </span>
-                  <span className="text-[11px] text-slate-500 font-mono">v4.1.7 Production</span>
+                  <span className="text-[11px] text-slate-500 font-mono">v4.1.8 Production</span>
                 </div>
 
                 {/* OS Toggle Selector */}
@@ -668,7 +668,7 @@ export default function Home() {
                         href={`/api/download?email=${encodeURIComponent(registeredUser?.email || formData.email)}&os=windows`}
                         className="w-full py-3.5 rounded-xl bg-gradient-to-r from-cyan-600 to-blue-600 hover:from-cyan-500 hover:to-blue-500 text-white font-extrabold text-base flex items-center justify-center gap-2 shadow-lg shadow-cyan-500/20 transition"
                       >
-                        <Download className="w-5 h-5" /> Download Windows App v4.1.7 (.exe)
+                        <Download className="w-5 h-5" /> Download Windows App v4.1.8 (.exe)
                       </a>
                       <div className="text-center text-[11px] text-slate-400 pt-1">
                         Includes Smart Top-50 LeadRanker (11 &gt; 13 &gt; 12, CBSE, JEE/NEET URLs), 2h Cooldown, Manual Refresh &amp; LSQ Login Guard.
