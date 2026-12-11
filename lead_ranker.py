@@ -283,7 +283,7 @@ class LeadRanker:
     """
 
     TOP_N = 50
-    EXPLORE_SLOTS = 8
+    EXPLORE_SLOTS = 5
     REFRESH_INTERVAL_SEC = 3600  # 1 hour
 
     def __init__(self, client: Optional[LeadSquaredClient] = None) -> None:
@@ -691,6 +691,7 @@ class LeadRanker:
         board = str(lead.get("mx_Board") or "")
         stream = str(lead.get("mx_Stream") or "")
         city = str(lead.get("mx_City") or "")
+        state_low = str(lead.get("mx_State") or "").strip().lower()
         notes_low = str(lead.get("Notes") or "").lower()
 
         grade_rank = self._classify_grade(grade)
@@ -752,6 +753,7 @@ class LeadRanker:
             "voice_score": voice_score,
             "voice_pricing": voice_pricing,
             "voice_demo": voice_demo,
+            "is_south_non_cbse": 1 if (state_low in ("tamil nadu", "andhra pradesh", "telangana", "karnataka", "kerala", "puducherry") and board_rank != 2) else 0,
         }
 
     def score_features(self, feat: Dict[str, Any], effective_mode: str) -> Tuple[float, float, float, List[str]]:
@@ -882,6 +884,8 @@ class LeadRanker:
             logit += 0.35
         if feat["has_city"]:
             logit += 0.20
+        if feat.get("is_south_non_cbse", 0) and feat.get("calls_over_4min", 0) == 0:
+            logit -= 0.25
         if feat["calls_over_4min"] > 0:
             logit += 0.30
             reasons.append("Prior 4m+ Talker")
@@ -1109,7 +1113,7 @@ class LeadRanker:
                 cached = self.activity_cache.get(pid)
                 if not cached or cached.get("mod") != mod or cached.get("v") != FEATURE_SCHEMA_VERSION:
                     to_fetch.append(ld)
-                if len(to_fetch) >= 25:
+                if len(to_fetch) >= 40:
                     break
 
             # Pass 2: Concurrent activity fetch for top 25 uncached candidates (~4s)
