@@ -31,8 +31,9 @@ WEIGHTS_PATH = os.path.join(get_vault_dir(), "model_weights.json")
 DAILY_STATS_PATH = os.path.join(get_vault_dir(), "daily_stats.json")
 ACTIVITY_CACHE_PATH = os.path.join(get_vault_dir(), "activity_cache.json")
 RECENT_CALLS_PATH = os.path.join(get_vault_dir(), "recent_calls.json")
+VOICE_HISTORY_PATH = os.path.join(get_vault_dir(), "voice_history.json")
 PHONE_COOLDOWN_SECONDS = 7200  # 2-hour cooldown per 10-digit phone number
-FEATURE_SCHEMA_VERSION = 6
+FEATURE_SCHEMA_VERSION = 7
 
 CALL_DISP_EXCLUDE_KEYWORDS = (
     "invalid lead",
@@ -294,6 +295,7 @@ class LeadRanker:
         self.overflow_queue: List[Dict[str, Any]] = []
         self.dialed_in_cycle: set[str] = set()
         self.recent_phones: Dict[str, float] = self._load_recent_calls()
+        self.voice_history: Dict[str, Dict[str, Any]] = self._load_voice_history()
         self.last_refresh_ts: float = 0.0
         self._refresh_lock = asyncio.Lock()
         self._load_cached_queue()
@@ -348,6 +350,44 @@ class LeadRanker:
         self.recent_phones[norm] = datetime.now(timezone.utc).timestamp()
         self._save_recent_calls()
 
+    def _load_voice_history(self) -> Dict[str, Dict[str, Any]]:
+        if os.path.exists(VOICE_HISTORY_PATH):
+            try:
+                with open(VOICE_HISTORY_PATH, "r", encoding="utf-8") as f:
+                    data = json.load(f)
+                if isinstance(data, dict):
+                    return data
+            except Exception:
+                pass
+        return {}
+
+    def _save_voice_history(self) -> None:
+        try:
+            if len(self.voice_history) > 1000:
+                keys = list(self.voice_history.keys())[-1000:]
+                self.voice_history = {k: self.voice_history[k] for k in keys}
+            with open(VOICE_HISTORY_PATH, "w", encoding="utf-8") as f:
+                json.dump(self.voice_history, f)
+        except Exception:
+            pass
+
+    def record_voice_insight(
+        self,
+        prospect_id: str,
+        voice_score: float,
+        voice_signals: Optional[List[str]] = None,
+        ai_disp: str = "",
+    ) -> None:
+        if not prospect_id or voice_score < 0.0:
+            return
+        self.voice_history[prospect_id] = {
+            "voice_score": round(float(voice_score), 3),
+            "voice_signals": list(voice_signals or []),
+            "ai_disp": ai_disp,
+            "ts": datetime.now(timezone.utc).timestamp(),
+        }
+        self._save_voice_history()
+
     def _load_weights(self) -> Dict[str, Any]:
         default_hours = {str(h): _default_ist_hour_affinity(h) for h in range(24)}
         default_signals = {
@@ -363,6 +403,9 @@ class LeadRanker:
             "warmup": 0.55,
             "website": 0.70,
             "callback": 0.95,
+            "voice_intent": 1.25,
+            "voice_pricing": 0.85,
+            "voice_demo": 0.95,
             "grade_11": 0.75,
             "grade_13": 0.50,
             "grade_12": 0.25,
@@ -653,6 +696,14 @@ class LeadRanker:
         grade_rank = self._classify_grade(grade)
         board_rank = self._classify_board(board)
 
+        vh = self.voice_history.get(str(lead.get("ProspectID") or ""), {})
+        voice_score = float(vh.get("voice_score", -1.0)) if vh else -1.0
+        vh_sigs = set(vh.get("voice_signals") or [])
+        voice_pricing = 1 if "asked_fee_pricing" in vh_sigs else 0
+        voice_demo = 1 if "asked_batch_demo" in vh_sigs else 0
+        if any(s in vh_sigs for s in ("wrong_invalid", "language_barrier", "hard_rejection")):
+            call_disp_excluded = 1
+
         # Pass-1 enrichment from Lead object's max activity fields (when activities not fetched yet)
         if not activities:
             max_act_name = str(lead.get("ProspectActivityName_Max") or "").lower()
@@ -698,6 +749,9 @@ class LeadRanker:
             "call_disp_excluded": call_disp_excluded,
             "called_by_agent": called_by_agent,
             "has_callback_disp": has_callback_disp,
+            "voice_score": voice_score,
+            "voice_pricing": voice_pricing,
+            "voice_demo": voice_demo,
         }
 
     def score_features(self, feat: Dict[str, Any], effective_mode: str) -> Tuple[float, float, float, List[str]]:
@@ -718,6 +772,8 @@ class LeadRanker:
             p_pick = 0.65 * base_p + 0.35 * max(0.25, min(0.95, connect_rate + 0.25))
         if feat.get("has_callback_disp", 0):
             p_pick += 0.12
+        if feat.get("voice_score", -1.0) >= 0.60:
+            p_pick += 0.12 * feat["voice_score"]
 
         if feat["inbound_answered_calls"] >= 1:
             p_pick += 0.14
@@ -778,6 +834,16 @@ class LeadRanker:
         if feat.get("has_callback_disp", 0):
             logit += sw.get("callback", 0.95)
             reasons.append("Callback Due")
+
+        v_score = float(feat.get("voice_score", -1.0))
+        if v_score >= 0.0:
+            logit += (v_score - 0.35) * sw.get("voice_intent", 1.25) * 1.35
+            if feat.get("voice_pricing", 0):
+                logit += sw.get("voice_pricing", 0.85)
+            if feat.get("voice_demo", 0):
+                logit += sw.get("voice_demo", 0.95)
+            if v_score >= 0.60:
+                reasons.insert(0, "Voice: High Intent")
 
         if feat["inbound_answered_calls"] >= 1:
             logit += sw["inbound"]
@@ -1218,9 +1284,15 @@ class LeadRanker:
         connected: bool,
         talk_sec: int = 0,
         ai_disp: str = "",
+        voice_score: float = -1.0,
+        voice_signals: Optional[List[str]] = None,
     ) -> None:
         """Update daily KPI stats and online self-learning weights after each call."""
         self.stats.record_dial(connected, talk_sec)
+
+        pid_val = str((lead_item or {}).get("prospect_id") or "")
+        if pid_val and voice_score >= 0.0:
+            self.record_voice_insight(pid_val, voice_score, voice_signals, ai_disp)
 
         hour_key = str(_ist_now().hour)
         cur_p = float(self.weights["hour_profile"].get(hour_key, 0.65))
@@ -1267,6 +1339,9 @@ class LeadRanker:
                 ("inbound", feat.get("inbound_answered_calls", 0) >= 1, 0.2, 1.8),
                 ("warmup", 1 <= feat.get("answered_calls", 0) <= 3, 0.15, 1.5),
                 ("website", feat.get("is_website_source", 0) > 0, 0.1, 1.2),
+                ("voice_intent", feat.get("voice_score", -1.0) >= 0.55 or voice_score >= 0.55, 0.4, 2.5),
+                ("voice_pricing", feat.get("voice_pricing", 0) > 0 or ("asked_fee_pricing" in (voice_signals or [])), 0.3, 2.0),
+                ("voice_demo", feat.get("voice_demo", 0) > 0 or ("asked_batch_demo" in (voice_signals or [])), 0.3, 2.2),
                 ("board_cbse", feat.get("board_rank", 0) == 2, 0.35, 1.5),
                 ("grade_11", feat.get("grade_rank", 0) == 3, 0.50, 1.6),
                 ("grade_13", feat.get("grade_rank", 0) == 2, 0.30, 1.3),

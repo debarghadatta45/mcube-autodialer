@@ -87,14 +87,65 @@ CLASSIFIER_RULES: List[Tuple[str, str, float, List[str]]] = [
 ]
 
 
+POSITIVE_VOICE_PATTERNS: Dict[str, Tuple[float, List[str]]] = {
+    "asked_fee_pricing": (0.28, [r"\bfees?\b", r"\bpric(?:e|ing)\b", r"\bcost\b", r"\bemi\b", r"\bdiscount\b", r"\bscholarship\b", r"\bhow much\b"]),
+    "asked_batch_demo": (0.28, [r"\bdemo\b", r"\btrial\b", r"\bcounselling\b", r"\bbatch\b", r"\btiming\b", r"\bsyllabus\b", r"\blive class\b", r"\bteacher\b"]),
+    "parent_or_exam_context": (0.18, [r"\bparent\b", r"\bfather\b", r"\bmother\b", r"\b11th\b", r"\b12th\b", r"\b13th\b", r"\bjee\b", r"\bneet\b", r"\bcbse\b"]),
+    "asked_callback": (0.16, [r"\bcall (?:me )?(?:back|later|tomorrow|evening|morning)\b", r"\bafter school\b", r"\bbusy right now\b"]),
+}
+
+NEGATIVE_VOICE_PATTERNS: Dict[str, Tuple[float, List[str]]] = {
+    "wrong_invalid": (0.45, [r"\bwrong number\b", r"\bwrong person\b", r"\bnot my name\b", r"\bdidn'?t register\b", r"\bby mistake\b"]),
+    "language_barrier": (0.45, [r"\btamil\b", r"\btelugu\b", r"\btelegu\b", r"\bkannada\b", r"\bmalayalam\b", r"\bdon'?t understand\b"]),
+    "hard_rejection": (0.40, [r"\bnot interested\b", r"\balready joined\b", r"\ballen\b", r"\baakash\b", r"\bphysics wallah\b", r"\bdon'?t call\b"]),
+}
+
+
+def extract_voice_signals(text: str, call_dur_sec: int = 0) -> Tuple[float, List[str], int]:
+    """Compute (voice_score_0_to_1, detected_voice_signals, word_count) from transcript."""
+    clean = (text or "").strip()
+    words = len(clean.split()) if clean else 0
+    low = clean.lower()
+
+    signals: List[str] = []
+    score = 0.20 if words >= 10 else 0.05
+    if words >= 45:
+        score += 0.18
+        signals.append("engaged_speech")
+    elif words >= 20:
+        score += 0.10
+
+    if call_dur_sec >= 240:
+        score += 0.18
+    elif call_dur_sec >= 90:
+        score += 0.10
+
+    for sig, (w, pats) in POSITIVE_VOICE_PATTERNS.items():
+        if any(re.search(p, low, re.I) for p in pats):
+            signals.append(sig)
+            score += w
+
+    for sig, (pen, pats) in NEGATIVE_VOICE_PATTERNS.items():
+        if any(re.search(p, low, re.I) for p in pats):
+            signals.append(sig)
+            score -= pen
+
+    return round(max(0.0, min(1.0, score)), 3), signals, words
+
+
 def classify_transcript(text: str, call_dur_sec: int = 0) -> Dict[str, Any]:
-    """Map an offline call transcript (+ duration) to MCUBE #l1 / #l2 disposition."""
+    """Map an offline call transcript (+ duration) to MCUBE #l1 / #l2 disposition + voice score."""
+    voice_score, voice_signals, word_count = extract_voice_signals(text, call_dur_sec)
+
     if 0 < call_dur_sec < 15:
         return {
             "l1": "Non Contact",
             "l2": "Online School Pitched?",
             "l3": "No",
             "confidence": 1.0,
+            "voice_score": voice_score,
+            "voice_signals": voice_signals,
+            "word_count": word_count,
             "reason": f"Short call ({call_dur_sec}s < 15s)",
             "transcript": text.strip(),
         }
@@ -106,6 +157,9 @@ def classify_transcript(text: str, call_dur_sec: int = 0) -> Dict[str, Any]:
             "l2": "",
             "l3": "",
             "confidence": 0.0,
+            "voice_score": voice_score,
+            "voice_signals": voice_signals,
+            "word_count": word_count,
             "reason": "No speech detected",
             "transcript": "",
         }
@@ -122,6 +176,9 @@ def classify_transcript(text: str, call_dur_sec: int = 0) -> Dict[str, Any]:
                 "l2": l2,
                 "l3": "",
                 "confidence": round(conf, 2),
+                "voice_score": voice_score,
+                "voice_signals": voice_signals,
+                "word_count": word_count,
                 "reason": f"Matched {hits} offline transcript signal(s)",
                 "transcript": text.strip()[:400],
             }
@@ -133,7 +190,10 @@ def classify_transcript(text: str, call_dur_sec: int = 0) -> Dict[str, Any]:
         "l1": "Lead Connected",
         "l2": "",
         "l3": "",
-        "confidence": 0.55,
+        "confidence": 0.55 if word_count < 15 else 0.76,
+        "voice_score": voice_score,
+        "voice_signals": voice_signals,
+        "word_count": word_count,
         "reason": "Conversation detected without terminal/callback keywords",
         "transcript": text.strip()[:400],
     }

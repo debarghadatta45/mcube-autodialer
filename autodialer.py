@@ -687,6 +687,8 @@ class AutoDialer:
         self._allow_short_auto_disp = False
         self._last_ai_disp = ""
         self._last_ai_note = ""
+        self._last_voice_score = -1.0
+        self._last_voice_signals: list[str] = []
         self.creds: LSQCredentials = load_credentials()
         self.lsq_client: Optional[LeadSquaredClient] = LeadSquaredClient(self.creds) if self.creds.is_configured() else None
         self.ranker: LeadRanker = LeadRanker(self.lsq_client)
@@ -1910,6 +1912,8 @@ class AutoDialer:
         self.ctrl.resume_event.clear()
         self._last_ai_disp = ""
         self._last_ai_note = ""
+        self._last_voice_score = -1.0
+        self._last_voice_signals = []
         asyncio.create_task(self._audio_sidecar_post("/start", timeout_s=1.5))
 
         log("=" * 65, "OK")
@@ -2011,10 +2015,13 @@ class AutoDialer:
                                     l2_pred = str(ai_res.get("l2") or "").strip()
                                     conf = float(ai_res.get("confidence") or 0.0)
                                     tr_snip = str(ai_res.get("transcript") or "").strip()
+                                    if "voice_score" in ai_res:
+                                        self._last_voice_score = float(ai_res.get("voice_score") or -1.0)
+                                        self._last_voice_signals = list(ai_res.get("voice_signals") or [])
                                     if l1_pred and conf >= 0.70:
                                         self._last_ai_disp = l1_pred
                                         if tr_snip:
-                                            self._last_ai_note = f"[AutoDialer Call Summary ({int(call_dur_now)}s) | {l1_pred} ({int(conf*100)}%)]: {tr_snip[:450]}"
+                                            self._last_ai_note = f"[AutoDialer Call Summary ({int(call_dur_now)}s) | Voice={int(max(0.0, self._last_voice_score)*100)}% | {l1_pred} ({int(conf*100)}%)]: {tr_snip[:420]}"
                                         chosen_l1, chosen_l2 = l1_pred, l2_pred
                                         src_tag = f"AI {int(conf*100)}%"
                                         can_auto_submit = conf >= 0.75
@@ -2515,7 +2522,14 @@ class AutoDialer:
                         if self._last_ai_note and self.lsq_client and self.creds.is_configured() and lead.get("key"):
                             if await self.lsq_client.create_lead_note(lead["key"], self._last_ai_note):
                                 log("📝 Saved offline call summary note to LeadSquared.", "OK")
-                        self.ranker.record_call_outcome(ranked_lead, connected=True, talk_sec=talk_sec, ai_disp=self._last_ai_disp)
+                        self.ranker.record_call_outcome(
+                            ranked_lead,
+                            connected=True,
+                            talk_sec=talk_sec,
+                            ai_disp=self._last_ai_disp,
+                            voice_score=self._last_voice_score,
+                            voice_signals=self._last_voice_signals,
+                        )
                         q_len = len(self.ranker.top_queue) + len(self.ranker.overflow_queue)
                         self.ctrl.update_kpi(self.ranker.stats.dials, self.ranker.stats.talktime_sec, q_len, eff_mode)
                         if not ranked_lead:
