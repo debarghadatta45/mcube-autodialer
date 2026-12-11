@@ -1741,16 +1741,18 @@ class AutoDialer:
         except Exception:
             return {}
 
-    async def prefill_mcube_disposition(self, page: Page, l1_text: str, l2_text: str = "") -> bool:
-        """Pre-fill #disposition -> online and #l1 (without submitting) for >=15s agent confirmation."""
+    async def prefill_mcube_disposition(self, page: Page, l1_text: str, l2_text: str = "", l3_text: str = "") -> bool:
+        """Pre-fill MCUBE Disposition Form (without clicking Submit) for 1-click agent submit."""
         try:
-            await asyncio.sleep(0.35)
+            await asyncio.sleep(0.3)
             if not await self._select_mcube_mat_option(page, "disposition", "online"):
                 return False
-            if not await self._select_mcube_mat_option(page, "l1", l1_text):
+            if l1_text and not await self._select_mcube_mat_option(page, "l1", l1_text):
                 return False
             if l2_text and await page.locator("#l2").count() > 0:
                 await self._select_mcube_mat_option(page, "l2", l2_text)
+            if l3_text and await page.locator("#l3").count() > 0:
+                await self._select_mcube_mat_option(page, "l3", l3_text)
             return True
         except Exception:
             return False
@@ -1909,6 +1911,7 @@ class AutoDialer:
                 pass
 
         saw_mcube_disp_open = False
+        prefill_base_done = False
         auto_disp_attempted = False
         call_ended_streak = 0
         try:
@@ -1932,6 +1935,10 @@ class AutoDialer:
                         }""")
                         if disp_open:
                             saw_mcube_disp_open = True
+                            if not prefill_base_done:
+                                prefill_base_done = True
+                                await self._select_mcube_mat_option(p, "disposition", "online")
+
                             still_on_call = await self._is_call_still_active(p)
                             if still_on_call:
                                 call_ended_streak = 0
@@ -1939,33 +1946,38 @@ class AutoDialer:
                                 call_ended_streak += 1
 
                             call_dur_now = time.time() - (self._call_answer_ts or time.time())
-                            # ONLY trigger auto-submit or Whisper classify after 2 consecutive confirmed call-ended polls
+                            # After call end is confirmed (2 polls), pre-fill full disposition for 1-click Submit
                             if call_ended_streak >= 2 and not auto_disp_attempted:
-                                log(f"📞 Call ended after {int(call_dur_now)}s — checking auto-disposition...", "INFO")
+                                auto_disp_attempted = True
+                                log(f"📞 Call ended after {int(call_dur_now)}s — auto pre-filling Disposition Form...", "INFO")
                                 if self._allow_short_auto_disp and call_dur_now < 15.0:
-                                    auto_disp_attempted = True
                                     asyncio.create_task(self._audio_sidecar_post("/cancel", timeout_s=1.0))
-                                    if await self.auto_submit_non_contact_disposition(p):
+                                    if await self.prefill_mcube_disposition(p, "Non Contact", "Online School Pitched?", "No"):
                                         self._last_ai_disp = "Non Contact"
-                                        disposition_saved.set()
-                                        break
-                                elif call_dur_now >= 15.0:
-                                    auto_disp_attempted = True
+                                        log("⚡ Pre-filled: online → Non Contact → Online School Pitched? → No (1-click Submit ready)", "OK")
+                                        self.ctrl.status("⚡ Pre-filled: Non Contact (1-Click Submit)")
+                                else:
                                     ai_res = await self._audio_sidecar_post(
                                         "/stop_and_classify",
                                         {"call_dur_sec": int(call_dur_now)},
                                         timeout_s=12.0,
                                     )
                                     l1_pred = str(ai_res.get("l1") or "").strip()
+                                    l2_pred = str(ai_res.get("l2") or "").strip()
                                     conf = float(ai_res.get("confidence") or 0.0)
                                     tr_snip = str(ai_res.get("transcript") or "").strip()
                                     if l1_pred and conf >= 0.70:
                                         self._last_ai_disp = l1_pred
                                         if tr_snip:
                                             self._last_ai_note = f"[AutoDialer Call Summary ({int(call_dur_now)}s) | {l1_pred} ({int(conf*100)}%)]: {tr_snip[:450]}"
-                                        if await self.prefill_mcube_disposition(p, l1_pred, str(ai_res.get("l2") or "")):
-                                            log(f"🤖 Offline Audio AI pre-filled: {l1_pred} ({int(conf*100)}%) — please confirm & Submit", "OK")
-                                            self.ctrl.status(f"🤖 Suggested: {l1_pred} (Confirm)")
+                                        chosen_l1, chosen_l2 = l1_pred, l2_pred
+                                        src_tag = f"AI {int(conf*100)}%"
+                                    else:
+                                        chosen_l1, chosen_l2 = "Lead Connected", ""
+                                        src_tag = "Default"
+                                    if await self.prefill_mcube_disposition(p, chosen_l1, chosen_l2):
+                                        log(f"⚡ Pre-filled ({src_tag}): online → {chosen_l1} (1-click Submit ready)", "OK")
+                                        self.ctrl.status(f"⚡ Pre-filled: {chosen_l1} (1-Click Submit)")
                         elif saw_mcube_disp_open and not disp_open:
                             log("MCUBE Disposition Form submitted/closed — AUTO-RESUMING!", "OK")
                             disposition_saved.set()
