@@ -1705,15 +1705,23 @@ class AutoDialer:
         """Open an Angular Material mat-select by id and pick the matching mat-option."""
         try:
             sel = page.locator(f"#{select_id}").first
-            if await sel.count() == 0:
+            try:
+                await sel.wait_for(state="visible", timeout=2500)
+            except Exception:
                 return False
             cur_txt = ((await sel.inner_text()) or "").strip().lower()
             target_low = option_text.strip().lower()
             if cur_txt == target_low:
                 return True
+            await sel.scroll_into_view_if_needed(timeout=1500)
             await sel.click(timeout=3000)
-            await asyncio.sleep(0.3)
+            await asyncio.sleep(0.35)
             all_opts = page.locator("mat-option, .mat-option")
+            try:
+                await all_opts.first.wait_for(state="visible", timeout=2000)
+            except Exception:
+                await page.keyboard.press("Escape")
+                return False
             exact_pat = re.compile(rf"^\s*{re.escape(option_text.strip())}\s*$", re.I)
             opt = all_opts.filter(has_text=exact_pat).first
             if await opt.count() == 0:
@@ -1721,8 +1729,9 @@ class AutoDialer:
             if await opt.count() == 0:
                 await page.keyboard.press("Escape")
                 return False
+            await opt.scroll_into_view_if_needed(timeout=1500)
             await opt.click(timeout=3000)
-            await asyncio.sleep(0.35)
+            await asyncio.sleep(0.45)
             return True
         except Exception:
             try:
@@ -1769,6 +1778,36 @@ class AutoDialer:
         except Exception:
             return {}
 
+    async def _is_disp_form_open(self, page: Page) -> bool:
+        """Detect visible MCUBE Disposition Form (safe for position:fixed overlays where offsetParent is null)."""
+        try:
+            return bool(await page.evaluate("""() => {
+                const isVis = (el) => {
+                    if (!el) return false;
+                    const st = window.getComputedStyle(el);
+                    if (!st || st.display === 'none' || st.visibility === 'hidden' || parseFloat(st.opacity || '1') === 0) return false;
+                    const r = el.getBoundingClientRect();
+                    return r.width > 10 && r.height > 10;
+                };
+                const dispSel = document.querySelector('#disposition');
+                if (isVis(dispSel)) return true;
+                const overlays = [...document.querySelectorAll('.cdk-overlay-pane, .dialerclass')];
+                return overlays.some(ov => isVis(ov) && (ov.innerText || '').toUpperCase().includes('DISPOSITION'));
+            }"""))
+        except Exception:
+            return False
+
+    async def _click_mcube_submit(self, page: Page) -> bool:
+        """Wait briefly for MCUBE Disposition Submit button to enable and click it."""
+        sub_btn = page.locator(".cdk-overlay-pane button[type='submit'], .dialerclass button[type='submit']").first
+        for _ in range(4):
+            if await sub_btn.count() > 0 and await sub_btn.is_enabled():
+                await sub_btn.click(timeout=3000)
+                await asyncio.sleep(0.5)
+                return True
+            await asyncio.sleep(0.35)
+        return False
+
     async def prefill_mcube_disposition(self, page: Page, l1_text: str, l2_text: str = "", l3_text: str = "", l4_text: str = "") -> bool:
         """Pre-fill MCUBE Disposition Form (all 4 cascading levels) for auto-submit or 1-click submit."""
         try:
@@ -1777,11 +1816,11 @@ class AutoDialer:
                 return False
             if l1_text and not await self._select_mcube_mat_option(page, "l1", l1_text):
                 return False
-            if l2_text and await page.locator("#l2").count() > 0:
+            if l2_text:
                 await self._select_mcube_mat_option(page, "l2", l2_text)
-            if l3_text and await page.locator("#l3").count() > 0:
+            if l3_text:
                 await self._select_mcube_mat_option(page, "l3", l3_text)
-            if l4_text and await page.locator("#l4").count() > 0:
+            if l4_text:
                 await self._select_mcube_mat_option(page, "l4", l4_text)
             return True
         except Exception:
@@ -1820,12 +1859,18 @@ class AutoDialer:
 
         try:
             portal = await portal_page.evaluate("""() => {
-                const visibleNotifs = [...document.querySelectorAll('.call-notification')]
-                    .filter(n => n.offsetParent !== null);
+                const isVis = (el) => {
+                    if (!el) return false;
+                    const st = window.getComputedStyle(el);
+                    if (!st || st.display === 'none' || st.visibility === 'hidden') return false;
+                    const r = el.getBoundingClientRect();
+                    return r.width > 0 && r.height > 0;
+                };
+                const visibleNotifs = [...document.querySelectorAll('.call-notification')].filter(isVis);
                 const notifTxt = visibleNotifs.map(n => n.innerText || '').join(' ').toUpperCase();
-                const ov = document.querySelector('.cdk-overlay-pane, .dialerclass');
+                const ov = [...document.querySelectorAll('.cdk-overlay-pane, .dialerclass')].find(isVis) || null;
                 const badge = ov ? ov.querySelector('.call-sec span, .badge, .status') : null;
-                const badgeTxt = (badge && badge.offsetParent !== null) ? (badge.innerText || '').toUpperCase() : '';
+                const badgeTxt = isVis(badge) ? (badge.innerText || '').toUpperCase() : '';
                 const combined = `${notifTxt} ${badgeTxt}`;
 
                 const explicitlyEnded = (
@@ -1846,7 +1891,7 @@ class AutoDialer:
                 );
                 // Also check if Hangup/End Call button is still visible on portal
                 const hangBtn = ov ? ov.querySelector('button[title*="Hangup" i], button[title*="End" i], .hangup-btn') : null;
-                return { explicitlyEnded, explicitlyActive, hasHangBtn: !!(hangBtn && hangBtn.offsetParent !== null) };
+                return { explicitlyEnded, explicitlyActive, hasHangBtn: isVis(hangBtn) };
             }""")
             if portal.get("explicitlyActive") or portal.get("hasHangBtn"):
                 return True
@@ -1861,20 +1906,15 @@ class AutoDialer:
         online -> Non Contact -> Online School Pitched? -> No -> Submit.
         """
         try:
-            await asyncio.sleep(0.4)
+            await asyncio.sleep(0.35)
             if not await self._select_mcube_mat_option(page, "disposition", "online"):
                 return False
             if not await self._select_mcube_mat_option(page, "l1", "Non Contact"):
                 return False
-            if await page.locator("#l2").count() > 0:
-                await self._select_mcube_mat_option(page, "l2", "Online School Pitched?")
-            if await page.locator("#l3").count() > 0:
-                await self._select_mcube_mat_option(page, "l3", "No")
+            await self._select_mcube_mat_option(page, "l2", "Online School Pitched?")
+            await self._select_mcube_mat_option(page, "l3", "No")
 
-            sub_btn = page.locator(".cdk-overlay-pane button[type='submit'], .dialerclass button[type='submit']").first
-            if await sub_btn.count() > 0 and await sub_btn.is_enabled():
-                await sub_btn.click(timeout=3000)
-                await asyncio.sleep(0.5)
+            if await self._click_mcube_submit(page):
                 log("⚡ Auto-submitted MCUBE Disposition: online → Non Contact → Online School Pitched? → No (<15s call)", "OK")
                 self.ctrl.status("⚡ AUTO-DISP: NON CONTACT (<15s)")
                 return True
@@ -1895,10 +1935,7 @@ class AutoDialer:
                     if p.is_closed() or "vedantu.mcube.com" not in p.url.lower():
                         continue
                     try:
-                        disp_open = await p.evaluate("""() => {
-                            const ov = document.querySelector('.cdk-overlay-pane, .dialerclass');
-                            return !!(ov && ov.offsetParent !== null && (ov.innerText || '').toUpperCase().includes('DISPOSITION'));
-                        }""")
+                        disp_open = await self._is_disp_form_open(p)
                         if disp_open and not await self._is_call_still_active(p):
                             await self.auto_submit_non_contact_disposition(p)
                             return
@@ -1968,7 +2005,9 @@ class AutoDialer:
 
         saw_mcube_disp_open = False
         prefill_base_done = False
-        auto_disp_attempted = False
+        auto_disp_done = False
+        auto_disp_attempts = 0
+        cached_ai_res: Optional[dict] = None
         call_ended_streak = 0
         try:
             # Stay paused until:
@@ -1980,20 +2019,29 @@ class AutoDialer:
                 if not self.ctrl.paused:
                     break
 
+                # Refresh mcube_pages dynamically if vedantu.mcube.com was opened later
+                if not any((not mp.is_closed() and "vedantu.mcube.com" in (mp.url or "").lower()) for mp in self.mcube_pages):
+                    if self.browser and self.browser.contexts:
+                        for ctx in self.browser.contexts:
+                            for cp in ctx.pages:
+                                if not cp.is_closed() and "vedantu.mcube.com" in (cp.url or "").lower() and cp not in self.mcube_pages:
+                                    self.mcube_pages.append(cp)
+                                    try:
+                                        cp.on("response", on_mcube_response)
+                                    except Exception:
+                                        pass
+
                 # Poll MCUBE Disposition Form open -> closed transition for auto-resume
                 for p in self.mcube_pages:
-                    if p.is_closed() or "vedantu.mcube.com" not in p.url.lower():
+                    if p.is_closed() or "vedantu.mcube.com" not in (p.url or "").lower():
                         continue
                     try:
-                        disp_open = await p.evaluate("""() => {
-                            const ov = document.querySelector('.cdk-overlay-pane, .dialerclass');
-                            return !!(ov && ov.offsetParent !== null && (ov.innerText || '').toUpperCase().includes('DISPOSITION'));
-                        }""")
+                        disp_open = await self._is_disp_form_open(p)
                         if disp_open:
                             saw_mcube_disp_open = True
                             if not prefill_base_done:
-                                prefill_base_done = True
-                                await self._select_mcube_mat_option(p, "disposition", "online")
+                                if await self._select_mcube_mat_option(p, "disposition", "online"):
+                                    prefill_base_done = True
 
                             still_on_call = await self._is_call_still_active(p)
                             if still_on_call:
@@ -2003,21 +2051,24 @@ class AutoDialer:
 
                             call_dur_now = time.time() - (self._call_answer_ts or time.time())
                             # After call end is confirmed (2 polls), auto-submit <15s or >=15s voice-classified disposition
-                            if call_ended_streak >= 2 and not auto_disp_attempted:
-                                auto_disp_attempted = True
-                                log(f"📞 Call ended after {int(call_dur_now)}s — processing auto-disposition...", "INFO")
+                            if call_ended_streak >= 2 and not auto_disp_done and auto_disp_attempts < 3:
+                                auto_disp_attempts += 1
+                                log(f"📞 Call ended after {int(call_dur_now)}s — processing auto-disposition (try {auto_disp_attempts}/3)...", "INFO")
                                 if self._allow_short_auto_disp and call_dur_now < 15.0:
                                     asyncio.create_task(self._audio_sidecar_post("/cancel", timeout_s=1.0))
                                     if await self.auto_submit_non_contact_disposition(p):
                                         self._last_ai_disp = "Non Contact"
+                                        auto_disp_done = True
                                         disposition_saved.set()
                                         break
                                 else:
-                                    ai_res = await self._audio_sidecar_post(
-                                        "/stop_and_classify",
-                                        {"call_dur_sec": int(call_dur_now)},
-                                        timeout_s=12.0,
-                                    )
+                                    if cached_ai_res is None:
+                                        cached_ai_res = await self._audio_sidecar_post(
+                                            "/stop_and_classify",
+                                            {"call_dur_sec": int(call_dur_now)},
+                                            timeout_s=20.0,
+                                        )
+                                    ai_res = cached_ai_res or {}
                                     l1_pred = str(ai_res.get("l1") or "").strip()
                                     l2_pred = str(ai_res.get("l2") or "").strip()
                                     l3_pred = str(ai_res.get("l3") or "Online School Pitched?").strip()
@@ -2039,10 +2090,8 @@ class AutoDialer:
                                         src_tag = "Default"
                                         can_auto_submit = False
                                     if await self.prefill_mcube_disposition(p, chosen_l1, chosen_l2, chosen_l3, chosen_l4):
-                                        sub_btn = p.locator(".cdk-overlay-pane button[type='submit'], .dialerclass button[type='submit']").first
-                                        if can_auto_submit and await sub_btn.count() > 0 and await sub_btn.is_enabled():
-                                            await sub_btn.click(timeout=3000)
-                                            await asyncio.sleep(0.5)
+                                        auto_disp_done = True
+                                        if can_auto_submit and await self._click_mcube_submit(p):
                                             log(f"🤖 Auto-submitted ({src_tag}): online → {chosen_l1} → {chosen_l2}", "OK")
                                             self.ctrl.status(f"🤖 Auto-Submitted: {chosen_l1}")
                                             disposition_saved.set()
@@ -2053,8 +2102,8 @@ class AutoDialer:
                             log("MCUBE Disposition Form submitted/closed — AUTO-RESUMING!", "OK")
                             disposition_saved.set()
                             break
-                    except Exception:
-                        pass
+                    except Exception as e:
+                        log(f"MCUBE disposition poll note: {e}", "WARN")
 
                 if disposition_saved.is_set():
                     break
