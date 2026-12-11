@@ -684,6 +684,7 @@ class AutoDialer:
         self.processed = set()
         self.current_phone = ""
         self._call_answer_ts = 0.0
+        self._allow_short_auto_disp = False
         self.creds: LSQCredentials = load_credentials()
         self.lsq_client: Optional[LeadSquaredClient] = LeadSquaredClient(self.creds) if self.creds.is_configured() else None
         self.ranker: LeadRanker = LeadRanker(self.lsq_client)
@@ -1472,6 +1473,7 @@ class AutoDialer:
         self.ctrl.customer_answered.clear()
         self.ctrl.skip_lead.clear()
         self._call_answer_ts = 0.0
+        self._allow_short_auto_disp = False
 
         await self.find_pages()
 
@@ -1526,6 +1528,7 @@ class AutoDialer:
                 log("Customer Answer confirmed via Controller!", "OK")
                 if not self._call_answer_ts:
                     self._call_answer_ts = time.time()
+                self._allow_short_auto_disp = True
                 return "CONNECTED"
 
             if self.ctrl.skip_lead.is_set():
@@ -1538,6 +1541,7 @@ class AutoDialer:
                 saw_on_call = True
                 if not self._call_answer_ts:
                     self._call_answer_ts = time.time()
+                self._allow_short_auto_disp = True
                 log("📞 CALL STATUS: ANSWER / DISPOSITION CONFIRMED — AUTO-PAUSED!", "OK")
                 return "CONNECTED"
             elif status == "HANGUP":
@@ -1596,6 +1600,9 @@ class AutoDialer:
 
                     if sp.get("confBridged"):
                         log("MCUBE Softphone: Customer bridged into conference!", "OK")
+                        if not self._call_answer_ts:
+                            self._call_answer_ts = time.time()
+                        self._allow_short_auto_disp = True
                         return "CONNECTED"
 
                     if sp.get("activeCount", 0) > 0:
@@ -1690,6 +1697,60 @@ class AutoDialer:
         except Exception:
             pass
 
+    async def _select_mcube_mat_option(self, page: Page, select_id: str, option_text: str) -> bool:
+        """Open an Angular Material mat-select by id and pick the matching mat-option."""
+        try:
+            sel = page.locator(f"#{select_id}").first
+            if await sel.count() == 0:
+                return False
+            cur_txt = ((await sel.inner_text()) or "").strip().lower()
+            if option_text.lower() in cur_txt:
+                return True
+            await sel.click(timeout=3000)
+            await asyncio.sleep(0.3)
+            opt = page.locator("mat-option, .mat-option").filter(has_text=option_text).first
+            if await opt.count() == 0:
+                await page.keyboard.press("Escape")
+                return False
+            await opt.click(timeout=3000)
+            await asyncio.sleep(0.35)
+            return True
+        except Exception:
+            try:
+                await page.keyboard.press("Escape")
+            except Exception:
+                pass
+            return False
+
+    async def auto_submit_non_contact_disposition(self, page: Page) -> bool:
+        """
+        Auto-fill & submit MCUBE Disposition Form for <15s calls:
+        online -> Non Contact -> Online School Pitched? -> No -> Submit.
+        """
+        try:
+            await asyncio.sleep(0.4)
+            if not await self._select_mcube_mat_option(page, "disposition", "online"):
+                return False
+            if not await self._select_mcube_mat_option(page, "l1", "Non Contact"):
+                return False
+            if await page.locator("#l2").count() > 0:
+                await self._select_mcube_mat_option(page, "l2", "Online School Pitched?")
+            if await page.locator("#l3").count() > 0:
+                await self._select_mcube_mat_option(page, "l3", "No")
+
+            sub_btn = page.locator(".cdk-overlay-pane button[type='submit'], .dialerclass button[type='submit']").first
+            if await sub_btn.count() > 0 and await sub_btn.is_enabled():
+                await sub_btn.click(timeout=3000)
+                await asyncio.sleep(0.5)
+                log("⚡ Auto-submitted MCUBE Disposition: online → Non Contact → Online School Pitched? → No (<15s call)", "OK")
+                self.ctrl.status("⚡ AUTO-DISP: NON CONTACT (<15s)")
+                return True
+            log("Auto-disposition skipped: Submit button remained disabled.", "WARN")
+            return False
+        except Exception as e:
+            log(f"Auto-disposition error (falling back to manual): {e}", "WARN")
+            return False
+
     async def wait_for_disposition(self):
         """
         Auto-pause on connected call and wait until disposition is sent or agent resumes.
@@ -1744,6 +1805,7 @@ class AutoDialer:
                 pass
 
         saw_mcube_disp_open = False
+        auto_disp_attempted = False
         try:
             # Stay paused until:
             # 1) LeadSquared disposition POST is caught, OR
@@ -1759,14 +1821,28 @@ class AutoDialer:
                     if p.is_closed() or "vedantu.mcube.com" not in p.url.lower():
                         continue
                     try:
-                        disp_open = await p.evaluate("""() => {
+                        disp_state = await p.evaluate("""() => {
                             const ov = document.querySelector('.cdk-overlay-pane, .dialerclass');
-                            if (!ov || ov.offsetParent === null) return false;
-                            const txt = (ov.innerText || '').toUpperCase();
-                            return txt.includes('DISPOSITION');
+                            const open = !!(ov && ov.offsetParent !== null && (ov.innerText || '').toUpperCase().includes('DISPOSITION'));
+                            const notif = document.querySelector('.call-notification');
+                            const onCall = !!(notif && (notif.innerText || '').toUpperCase().includes('ON CALL'));
+                            return { open, onCall };
                         }""")
+                        disp_open = disp_state.get("open", False)
+                        still_on_call = disp_state.get("onCall", False)
                         if disp_open:
                             saw_mcube_disp_open = True
+                            call_dur_now = time.time() - (self._call_answer_ts or time.time())
+                            if (
+                                not auto_disp_attempted
+                                and not still_on_call
+                                and self._allow_short_auto_disp
+                                and call_dur_now < 15.0
+                            ):
+                                auto_disp_attempted = True
+                                if await self.auto_submit_non_contact_disposition(p):
+                                    disposition_saved.set()
+                                    break
                         elif saw_mcube_disp_open and not disp_open:
                             log("MCUBE Disposition Form submitted/closed — AUTO-RESUMING!", "OK")
                             disposition_saved.set()

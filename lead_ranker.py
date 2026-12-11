@@ -32,7 +32,7 @@ DAILY_STATS_PATH = os.path.join(get_vault_dir(), "daily_stats.json")
 ACTIVITY_CACHE_PATH = os.path.join(get_vault_dir(), "activity_cache.json")
 RECENT_CALLS_PATH = os.path.join(get_vault_dir(), "recent_calls.json")
 PHONE_COOLDOWN_SECONDS = 7200  # 2-hour cooldown per 10-digit phone number
-FEATURE_SCHEMA_VERSION = 5
+FEATURE_SCHEMA_VERSION = 6
 
 CALL_DISP_EXCLUDE_KEYWORDS = (
     "invalid lead",
@@ -361,7 +361,8 @@ class LeadRanker:
             "engagement_pod": 0.45,
             "inbound": 0.70,
             "warmup": 0.55,
-            "website": 0.45,
+            "website": 0.70,
+            "callback": 0.95,
             "grade_11": 0.75,
             "grade_13": 0.50,
             "grade_12": 0.25,
@@ -547,6 +548,7 @@ class LeadRanker:
         unanswered_streak = 0
         call_disp_excluded = 0
         called_by_agent = 0
+        has_callback_disp = 0
         last_high_intent_dt: Optional[datetime] = None
         last_dial_dt: Optional[datetime] = None
 
@@ -621,7 +623,11 @@ class LeadRanker:
                 if disp_blob and "dnp" not in disp_blob and "noanswer" not in disp_blob and "wrapup timeout" not in disp_blob:
                     if any(k in disp_blob for k in CALL_DISP_EXCLUDE_KEYWORDS):
                         call_disp_excluded = 1
-                    elif any(k in disp_blob for k in ("schedule_callback", "callback", "demo", "interested", "follow")):
+                        has_callback_disp = 0
+                    elif any(k in disp_blob for k in ("schedule_callback", "callback_followup", "callback")):
+                        call_disp_excluded = 0
+                        has_callback_disp = 1
+                    elif any(k in disp_blob for k in ("demo", "interested", "follow")):
                         call_disp_excluded = 0
 
         last_dial_hours_ago = (
@@ -691,6 +697,7 @@ class LeadRanker:
             "board_rank": board_rank,
             "call_disp_excluded": call_disp_excluded,
             "called_by_agent": called_by_agent,
+            "has_callback_disp": has_callback_disp,
         }
 
     def score_features(self, feat: Dict[str, Any], effective_mode: str) -> Tuple[float, float, float, List[str]]:
@@ -709,12 +716,15 @@ class LeadRanker:
         p_pick = base_p
         if tot_calls > 0:
             p_pick = 0.65 * base_p + 0.35 * max(0.25, min(0.95, connect_rate + 0.25))
+        if feat.get("has_callback_disp", 0):
+            p_pick += 0.12
+
         if feat["inbound_answered_calls"] >= 1:
             p_pick += 0.14
         elif ans_calls >= 1:
             p_pick += 0.06
         if streak >= 3 and h_intent > 6.0:
-            p_pick *= math.exp(-0.18 * (streak - 2))
+            p_pick *= math.exp(-0.25 * (streak - 2))
 
         # Smart Time-Window Rechurning:
         # If lead had an unanswered dial < 2.5h ago in the SAME IST window, defer to next window
@@ -764,6 +774,10 @@ class LeadRanker:
         if feat.get("engagement_pod_count", 0) > 0:
             logit += min(0.75, feat["engagement_pod_count"] * sw["engagement_pod"] * intent_mult)
             reasons.append("Active POD/App")
+
+        if feat.get("has_callback_disp", 0):
+            logit += sw.get("callback", 0.95)
+            reasons.append("Callback Due")
 
         if feat["inbound_answered_calls"] >= 1:
             logit += sw["inbound"]
@@ -1011,7 +1025,9 @@ class LeadRanker:
                 pid = str(ld["ProspectID"])
                 mod = str(ld.get("LeadLastModifiedOn") or "")
                 cached = self.activity_cache.get(pid)
-                if cached and cached.get("mod") == mod:
+                if cached and cached.get("mod") == mod and cached.get("v") == FEATURE_SCHEMA_VERSION:
+                    if cached.get("feat", {}).get("call_disp_excluded", 0):
+                        continue
                     feat = cached["feat"]
                 else:
                     feat = self.extract_features(ld, [])
@@ -1042,7 +1058,16 @@ class LeadRanker:
                     try:
                         acts = await self.client.fetch_lead_activities(pid, max_items=25)
                         feat = self.extract_features(ld_item, acts)
-                        self.activity_cache[pid] = {"mod": mod, "v": FEATURE_SCHEMA_VERSION, "feat": feat}
+                        opp_info = await self.resolve_relevant_opportunity(pid, extra_excludes=extra_excludes)
+                        opp_excl = 1 if (opp_info and opp_info.get("excluded")) else 0
+                        opp_sub = (opp_info or {}).get("sub_stage", "")
+                        self.activity_cache[pid] = {
+                            "mod": mod,
+                            "v": FEATURE_SCHEMA_VERSION,
+                            "opp_sub": opp_sub,
+                            "opp_excl": opp_excl,
+                            "feat": feat,
+                        }
                     except Exception:
                         if pid not in self.activity_cache or self.activity_cache[pid].get("v") != FEATURE_SCHEMA_VERSION:
                             self.activity_cache[pid] = {"mod": mod, "v": FEATURE_SCHEMA_VERSION, "feat": self.extract_features(ld_item, [])}
@@ -1070,6 +1095,9 @@ class LeadRanker:
                 )
                 # Also skip if LSQ activity shows a dial within the last 2 hours
                 if feat.get("last_dial_hours_ago", 999.0) < 2.0:
+                    continue
+                # Skip leads whose Opportunity is already excluded (Demo Done / Deferred Hot / Won / Lost)
+                if cached and cached.get("v") == FEATURE_SCHEMA_VERSION and cached.get("opp_excl"):
                     continue
                 # Skip leads whose call logs already show Invalid Lead / Not Interested / Language Barrier
                 if feat.get("call_disp_excluded", 0):
@@ -1268,12 +1296,37 @@ class LeadRanker:
                 return dur
         return 0
 
+    @staticmethod
+    def _score_opportunity_candidate(opp: Dict[str, Any]) -> Tuple[int, float]:
+        """Rank non-excluded Opportunities by Open status, owner, actionable sub-stage, and recency."""
+        status = str(opp.get("Status") or "").strip().lower()
+        sub2 = str(opp.get("mx_Custom_2") or "").strip().lower()
+        sub4 = str(opp.get("mx_Custom_4") or "").strip().lower()
+        sub_blob = f"{sub2} {sub4}"
+        owner_blob = f"{opp.get('OwnerName') or ''} {opp.get('PAOwnerEmail') or ''}".lower()
+
+        pts = 0
+        if "open" in status:
+            pts += 50
+        if "debargha" in owner_blob:
+            pts += 30
+        if any(k in sub_blob for k in ("demo to be booked", "hot", "callback")):
+            pts += 25
+        elif any(k in sub_blob for k in ("lead connected", "assigned")):
+            pts += 15
+        elif "non contact" in sub_blob:
+            pts += 5
+
+        mod_dt = _parse_dt(opp.get("PAModifiedOn") or opp.get("ModifiedOn") or opp.get("CreatedOn"))
+        ts = mod_dt.timestamp() if mod_dt else 0.0
+        return (pts, ts)
+
     async def resolve_relevant_opportunity(
         self, prospect_id: str, extra_excludes: Optional[List[str]] = None
     ) -> Optional[Dict[str, Any]]:
         """
-        Fetch Opportunities for a Lead and return the most relevant active Opportunity
-        (excluding Demo Done, Deferred Hot, Wave Form not filled, Language Barrier, Won/Lost).
+        Fetch Opportunities for a Lead and return the MOST sales-relevant active Opportunity
+        (checking mx_Custom_2, mx_Custom_4, mx_Custom_12, Status, and ranking by stage/owner/recency).
         """
         if not self.client:
             return None
@@ -1286,21 +1339,31 @@ class LeadRanker:
             return None
 
         excludes = HARD_EXCLUDE_KEYWORDS + TERMINAL_STAGE_KEYWORDS + [e.lower() for e in (extra_excludes or []) if e]
+        candidates: List[Tuple[Tuple[int, float], Dict[str, Any]]] = []
         for opp in opps:
             opp_id = str(opp.get("OpportunityId") or "").strip()
             if not opp_id:
                 continue
             status = str(opp.get("Status") or "").strip()
             reason = str(opp.get("StatusReason") or "").strip()
-            sub = str(opp.get("mx_Custom_4") or "").strip()
+            sub2 = str(opp.get("mx_Custom_2") or "").strip()
+            sub4 = str(opp.get("mx_Custom_4") or "").strip()
+            sub = sub2 or sub4
             super_sub = str(opp.get("mx_Custom_12") or "").strip()
-            blob = f"{status} {reason} {sub} {super_sub}".lower()
+            blob = f"{status} {reason} {sub2} {sub4} {super_sub}".lower()
             if any(exc in blob for exc in excludes):
                 continue
-            return {
-                "opportunity_id": opp_id,
-                "status": f"{status} - {reason}".strip(" -") if reason else status,
-                "sub_stage": sub,
-                "super_sub_stage": super_sub,
-            }
-        return {"excluded": True}
+            candidates.append((
+                self._score_opportunity_candidate(opp),
+                {
+                    "opportunity_id": opp_id,
+                    "status": f"{status} - {sub}".strip(" -") if sub else (f"{status} - {reason}".strip(" -") if reason else status),
+                    "sub_stage": sub,
+                    "super_sub_stage": super_sub,
+                },
+            ))
+
+        if not candidates:
+            return {"excluded": True}
+        candidates.sort(key=lambda pair: pair[0], reverse=True)
+        return candidates[0][1]
