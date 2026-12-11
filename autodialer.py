@@ -1854,6 +1854,30 @@ class AutoDialer:
             log(f"Auto-disposition error (falling back to manual): {e}", "WARN")
             return False
 
+    async def handle_dnp_disposition_form(self) -> None:
+        """
+        After a DNP/TIMEOUT call ends, check if MCUBE opened a Disposition Form
+        popup on vedantu.mcube.com; if so, auto-fill & submit Non Contact cleanly.
+        """
+        try:
+            for _ in range(3):
+                for p in self.mcube_pages:
+                    if p.is_closed() or "vedantu.mcube.com" not in p.url.lower():
+                        continue
+                    try:
+                        disp_open = await p.evaluate("""() => {
+                            const ov = document.querySelector('.cdk-overlay-pane, .dialerclass');
+                            return !!(ov && ov.offsetParent !== null && (ov.innerText || '').toUpperCase().includes('DISPOSITION'));
+                        }""")
+                        if disp_open and not await self._is_call_still_active(p):
+                            await self.auto_submit_non_contact_disposition(p)
+                            return
+                    except Exception:
+                        pass
+                await asyncio.sleep(0.5)
+        except Exception:
+            pass
+
     async def wait_for_disposition(self):
         """
         Auto-pause on connected call and wait until disposition is sent or agent resumes.
@@ -2470,6 +2494,7 @@ class AutoDialer:
                         self.dnp += 1
                         self.ctrl.stats(self.dialed, self.connected, self.dnp)
                         self.ctrl.status(f"❌ {result}")
+                        await self.handle_dnp_disposition_form()
                         self.ranker.record_call_outcome(ranked_lead, connected=False, talk_sec=0)
                         await asyncio.sleep(DELAY_AFTER_DNP)
                         if not ranked_lead:
