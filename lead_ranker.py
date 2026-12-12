@@ -32,7 +32,7 @@ DAILY_STATS_PATH = os.path.join(get_vault_dir(), "daily_stats.json")
 ACTIVITY_CACHE_PATH = os.path.join(get_vault_dir(), "activity_cache.json")
 RECENT_CALLS_PATH = os.path.join(get_vault_dir(), "recent_calls.json")
 PHONE_COOLDOWN_SECONDS = 7200  # 2-hour cooldown per 10-digit phone number
-FEATURE_SCHEMA_VERSION = 8
+FEATURE_SCHEMA_VERSION = 9
 
 CALL_DISP_EXCLUDE_KEYWORDS = (
     "invalid lead",
@@ -590,6 +590,7 @@ class LeadRanker:
         called_by_agent = 0
         has_callback_disp = 0
         last_high_intent_dt: Optional[datetime] = None
+        last_jee_neet_dt: Optional[datetime] = None
         last_dial_dt: Optional[datetime] = None
 
         sorted_acts = sorted(
@@ -615,6 +616,8 @@ class LeadRanker:
             if self._has_jee_neet_url(act_blob):
                 jee_neet_url_count += 1
                 is_hi = True
+                if act_dt and (last_jee_neet_dt is None or act_dt > last_jee_neet_dt):
+                    last_jee_neet_dt = act_dt
 
             if self._has_pricing_signal(act_blob):
                 pricing_page_count += 1
@@ -727,8 +730,16 @@ class LeadRanker:
                 product_landing_count = max(product_landing_count, 1)
             if self._has_jee_neet_url(max_act_name) or self._has_jee_neet_url(notes_low):
                 jee_neet_url_count = max(jee_neet_url_count, 1)
+                if max_act_dt and (last_jee_neet_dt is None or max_act_dt > last_jee_neet_dt):
+                    last_jee_neet_dt = max_act_dt
             if max_act_dt and hours_since_hi >= 999.0:
                 hours_since_hi = max(0.05, (now_utc - max_act_dt).total_seconds() / 3600.0)
+
+        jee_neet_after_last_call = (
+            1
+            if (last_jee_neet_dt is not None and (last_dial_dt is None or last_jee_neet_dt > last_dial_dt))
+            else 0
+        )
 
         return {
             "current_hour_ist": now_ist.hour,
@@ -739,6 +750,7 @@ class LeadRanker:
             "demo_booked_hard": demo_booked_hard,
             "demo_requested_soft": demo_requested_soft,
             "jee_neet_url_count": jee_neet_url_count,
+            "jee_neet_after_last_call": jee_neet_after_last_call,
             "pricing_page_count": pricing_page_count,
             "abandoned_checkout_count": abandoned_checkout_count,
             "high_value_order_count": high_value_order_count,
@@ -789,13 +801,20 @@ class LeadRanker:
         if streak >= 3 and h_intent > 6.0:
             p_pick *= math.exp(-0.25 * (streak - 2))
 
+        is_dnp_10_plus = (streak >= 10) or (tot_calls >= 10 and ans_calls == 0)
+        has_post_call_jee_neet = feat.get("jee_neet_after_last_call", 0) > 0
+
         # Smart Time-Window Rechurning:
         # If lead had an unanswered dial < 2.5h ago in the SAME IST window, defer to next window
         cur_window = _ist_window_bucket(feat["current_hour_ist"])
         if streak > 0 and feat.get("last_dial_hours_ago", 999.0) < 2.5 and feat.get("last_dial_window") == cur_window:
             p_pick *= 0.45
 
-        p_pick = round(max(0.10, min(0.96, p_pick)), 4)
+        if is_dnp_10_plus and not has_post_call_jee_neet:
+            # 10+ DNP without any JEE/NEET activity after last call -> very low connectivity
+            p_pick = round(max(0.05, min(0.12, p_pick * 0.25)), 4)
+        else:
+            p_pick = round(max(0.10, min(0.96, p_pick)), 4)
 
         # Sub-model B: P(Talk > 4m)
         sw = self.weights["signal_weights"]
@@ -812,7 +831,15 @@ class LeadRanker:
 
         if feat.get("jee_neet_url_count", 0) > 0:
             logit += min(1.60, (sw["jee_neet_url"] + 0.15 * (feat["jee_neet_url_count"] - 1)) * intent_mult)
-            reasons.append("JEE/NEET URL")
+            if has_post_call_jee_neet and tot_calls > 0:
+                logit += 0.55
+                reasons.append("Post-Call JEE/NEET")
+            else:
+                reasons.append("JEE/NEET URL")
+
+        if is_dnp_10_plus and not has_post_call_jee_neet:
+            logit -= 1.75
+            reasons.append("10+ DNP (Low Connect)")
 
         if feat.get("free_order_count", 0) > 0 and feat.get("high_value_order_count", 0) == 0 and feat.get("jee_neet_url_count", 0) == 0:
             logit -= 0.55
