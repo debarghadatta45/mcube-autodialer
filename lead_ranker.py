@@ -32,7 +32,7 @@ DAILY_STATS_PATH = os.path.join(get_vault_dir(), "daily_stats.json")
 ACTIVITY_CACHE_PATH = os.path.join(get_vault_dir(), "activity_cache.json")
 RECENT_CALLS_PATH = os.path.join(get_vault_dir(), "recent_calls.json")
 PHONE_COOLDOWN_SECONDS = 7200  # 2-hour cooldown per 10-digit phone number
-FEATURE_SCHEMA_VERSION = 7
+FEATURE_SCHEMA_VERSION = 8
 
 CALL_DISP_EXCLUDE_KEYWORDS = (
     "invalid lead",
@@ -352,10 +352,11 @@ class LeadRanker:
         default_hours = {str(h): _default_ist_hour_affinity(h) for h in range(24)}
         default_signals = {
             "demo_booked": 1.55,
-            "jee_neet_url": 1.15,
+            "jee_neet_url": 1.35,
+            "high_value_order": 1.30,
             "pricing_page": 0.90,
             "demo_requested": 0.85,
-            "checkout": 0.95,
+            "checkout": 0.75,
             "product_page": 0.45,
             "paid_intent": 0.55,
             "engagement_pod": 0.45,
@@ -363,9 +364,9 @@ class LeadRanker:
             "warmup": 0.55,
             "website": 0.70,
             "callback": 0.95,
-            "grade_11": 0.75,
-            "grade_13": 0.50,
-            "grade_12": 0.25,
+            "grade_11": 1.15,
+            "grade_13": 0.60,
+            "grade_12": 0.30,
             "board_cbse": 0.55,
         }
         if os.path.exists(WEIGHTS_PATH):
@@ -466,8 +467,7 @@ class LeadRanker:
     @staticmethod
     def _classify_grade(grade_raw: str) -> int:
         """
-        Rank LSQ mx_Grade: 11th highest (3) > 13th (2) > 12th (1) > other (0).
-        No Repeater/Dropper grade exists in LSQ.
+        Rank LSQ mx_Grade: 11th highest (3) > 13th (2) > 12th (1) > other (0) > 10th least (-1).
         """
         g = (grade_raw or "").strip().lower()
         if not g:
@@ -478,6 +478,8 @@ class LeadRanker:
             return 2
         if re.search(r"\b12(?:th)?\b|\bxii\b", g):
             return 1
+        if re.search(r"\b10(?:th)?\b|\bx\b", g):
+            return -1
         return 0
 
     @staticmethod
@@ -514,6 +516,42 @@ class LeadRanker:
         return " ".join(parts).lower()
 
     @staticmethod
+    def _extract_order_amount_and_free(act: Dict[str, Any], act_blob: str) -> Tuple[Optional[float], bool]:
+        """
+        Inspect an order/payment/checkout activity for monetary amount.
+        Returns (detected_amount_or_None, is_free_zero_order).
+        """
+        is_free_kw = bool(
+            re.search(
+                r"\bfree\b|\bzero\s*cost\b|(?:rs\.?|inr|₹)\s*0(?:\.0+)?\b|\b0(?:\.0+)?\s*(?:rs|inr|rupees)\b",
+                act_blob,
+            )
+        )
+        amounts: List[float] = []
+        af = act.get("ActivityFields") or {}
+        if isinstance(af, dict):
+            for k, v in af.items():
+                kl = str(k).lower()
+                if any(t in kl for t in ("amount", "price", "fee", "total", "value", "order")):
+                    try:
+                        num = float(re.sub(r"[^\d.]", "", str(v or "")))
+                        amounts.append(num)
+                    except Exception:
+                        pass
+        for m in re.finditer(
+            r"(?:rs\.?|inr|₹|amount|price|fee|order_amount|total)\s*[:=\-]?\s*(\d+(?:\.\d+)?)",
+            act_blob,
+        ):
+            try:
+                amounts.append(float(m.group(1)))
+            except Exception:
+                pass
+        if amounts:
+            max_amt = max(amounts)
+            return max_amt, (max_amt <= 0.0 or is_free_kw)
+        return None, is_free_kw
+
+    @staticmethod
     def _has_jee_neet_url(text_low: str) -> bool:
         return bool(re.search(r"\b(?:jee|neet)\b|/(?:jee|neet)|(?:jee|neet)[-_]", text_low))
 
@@ -538,6 +576,8 @@ class LeadRanker:
         jee_neet_url_count = 0
         pricing_page_count = 0
         abandoned_checkout_count = 0
+        high_value_order_count = 0
+        free_order_count = 0
         product_landing_count = 0
         paid_intent_count = 0
         engagement_pod_count = 0
@@ -588,14 +628,33 @@ class LeadRanker:
                 engagement_pod_count += 1
                 is_hi = True
 
-            if any(k in act_low or k in act_note for k in ("checkout", "payment", "cart", "buy now", "not paid order")):
-                abandoned_checkout_count += 1
-                is_hi = True
+            is_order_or_checkout = any(
+                k in act_low or k in act_note
+                for k in ("checkout", "payment", "cart", "buy now", "not paid order", "order")
+            )
+            if is_order_or_checkout:
+                amt, is_free_ord = self._extract_order_amount_and_free(act, act_blob)
+                if is_free_ord or (amt is not None and amt <= 0.0):
+                    free_order_count += 1
+                elif amt is not None and amt > 999.0:
+                    high_value_order_count += 1
+                    abandoned_checkout_count += 1
+                    is_hi = True
+                elif amt is None:
+                    abandoned_checkout_count += 1
+                    is_hi = True
+                else:
+                    # Small ticket (1..999): count lightly without high-value boost
+                    product_landing_count += 1
             elif str(act.get("EventCode") or "") == "211" or any(
                 k in act_low for k in ("landing", "product", "course", "pricing", "brochure")
             ):
-                product_landing_count += 1
-                is_hi = True
+                _, is_free_course = self._extract_order_amount_and_free(act, act_blob)
+                if is_free_course:
+                    free_order_count += 1
+                else:
+                    product_landing_count += 1
+                    is_hi = True
 
             if is_hi and act_dt and (last_high_intent_dt is None or act_dt > last_high_intent_dt):
                 last_high_intent_dt = act_dt
@@ -682,6 +741,8 @@ class LeadRanker:
             "jee_neet_url_count": jee_neet_url_count,
             "pricing_page_count": pricing_page_count,
             "abandoned_checkout_count": abandoned_checkout_count,
+            "high_value_order_count": high_value_order_count,
+            "free_order_count": free_order_count,
             "product_landing_count": product_landing_count,
             "paid_intent_count": paid_intent_count,
             "engagement_pod_count": engagement_pod_count,
@@ -745,9 +806,17 @@ class LeadRanker:
         logit = -1.15
         reasons: List[str] = []
 
+        if feat.get("high_value_order_count", 0) > 0:
+            logit += min(1.60, (sw.get("high_value_order", 1.30) + 0.15 * (feat["high_value_order_count"] - 1)) * intent_mult)
+            reasons.append("Order > ₹999")
+
         if feat.get("jee_neet_url_count", 0) > 0:
-            logit += min(1.50, (sw["jee_neet_url"] + 0.15 * (feat["jee_neet_url_count"] - 1)) * intent_mult)
+            logit += min(1.60, (sw["jee_neet_url"] + 0.15 * (feat["jee_neet_url_count"] - 1)) * intent_mult)
             reasons.append("JEE/NEET URL")
+
+        if feat.get("free_order_count", 0) > 0 and feat.get("high_value_order_count", 0) == 0 and feat.get("jee_neet_url_count", 0) == 0:
+            logit -= 0.55
+            reasons.append("Free/₹0 Order")
 
         if feat.get("pricing_page_count", 0) > 0:
             logit += min(1.20, (sw["pricing_page"] + 0.12 * (feat["pricing_page_count"] - 1)) * intent_mult)
@@ -791,7 +860,7 @@ class LeadRanker:
             logit += 0.65 * math.exp(-lam * feat["lead_age_hours"])
             reasons.append("Fresh Untouched")
 
-        # Grade priority: 11th (highest) > 13th > 12th
+        # Grade priority: 11th (highest) > 13th > 12th > 10th (least)
         grade_rank = feat.get("grade_rank", 0)
         if grade_rank == 3:
             logit += sw["grade_11"]
@@ -802,6 +871,9 @@ class LeadRanker:
         elif grade_rank == 1:
             logit += sw["grade_12"]
             reasons.append("Grade 12")
+        elif grade_rank == -1:
+            logit -= 0.95
+            reasons.append("Grade 10 (Low)")
 
         # Board priority: CBSE highest > other board
         board_rank = feat.get("board_rank", 0)
@@ -1251,9 +1323,10 @@ class LeadRanker:
             signal_checks = [
                 ("demo_booked", feat.get("demo_booked_hard", 0) > 0, 0.4, 2.5),
                 ("demo_requested", feat.get("demo_requested_soft", 0) > 0, 0.2, 2.0),
-                ("jee_neet_url", feat.get("jee_neet_url_count", 0) > 0, 0.5, 2.5),
+                ("jee_neet_url", feat.get("jee_neet_url_count", 0) > 0, 0.6, 2.5),
+                ("high_value_order", feat.get("high_value_order_count", 0) > 0, 0.6, 2.5),
                 ("pricing_page", feat.get("pricing_page_count", 0) > 0, 0.3, 2.2),
-                ("checkout", feat.get("abandoned_checkout_count", 0) > 0, 0.3, 2.2),
+                ("checkout", feat.get("abandoned_checkout_count", 0) > 0, 0.25, 2.0),
                 ("product_page", feat.get("product_landing_count", 0) > 0, 0.15, 1.5),
                 ("paid_intent", feat.get("paid_intent_count", 0) > 0, 0.15, 1.5),
                 ("engagement_pod", feat.get("engagement_pod_count", 0) > 0, 0.15, 1.5),
@@ -1261,17 +1334,17 @@ class LeadRanker:
                 ("warmup", 1 <= feat.get("answered_calls", 0) <= 3, 0.15, 1.5),
                 ("website", feat.get("is_website_source", 0) > 0, 0.1, 1.2),
                 ("board_cbse", feat.get("board_rank", 0) == 2, 0.35, 1.5),
-                ("grade_11", feat.get("grade_rank", 0) == 3, 0.50, 1.6),
-                ("grade_13", feat.get("grade_rank", 0) == 2, 0.30, 1.3),
+                ("grade_11", feat.get("grade_rank", 0) == 3, 0.80, 1.8),
+                ("grade_13", feat.get("grade_rank", 0) == 2, 0.35, 1.3),
                 ("grade_12", feat.get("grade_rank", 0) == 1, 0.10, 1.0),
             ]
             for key, active, lo, hi in signal_checks:
                 if active and key in sw:
                     sw[key] = round(max(lo, min(hi, float(sw[key]) + delta)), 4)
 
-            # Enforce domain invariants: Grade 11 > Grade 13 > Grade 12
+            # Enforce domain invariants: Grade 11 (highest) > Grade 13 > Grade 12
             sw["grade_13"] = round(max(sw["grade_13"], sw["grade_12"] + 0.15), 4)
-            sw["grade_11"] = round(max(sw["grade_11"], sw["grade_13"] + 0.15), 4)
+            sw["grade_11"] = round(max(sw["grade_11"], sw["grade_13"] + 0.25), 4)
 
         self._save_weights()
 
